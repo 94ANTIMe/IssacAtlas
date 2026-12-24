@@ -8,7 +8,7 @@ use crate::app_state::AchievementFilter;
 use crate::motion;
 use crate::platform::open_external;
 use crate::style::Palette;
-use crate::ui::{pill, AtlasApp};
+use crate::ui::AtlasApp;
 
 #[derive(Clone)]
 struct DisplayUnlockable {
@@ -111,6 +111,7 @@ impl AtlasApp {
             // 顶部五大掉落分类进度统计条
             .child(
                 div()
+                    .relative()
                     .p(px(16.))
                     .rounded(px(16.))
                     .bg(p.card)
@@ -120,6 +121,7 @@ impl AtlasApp {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
                     .child(
                         div()
                             .flex()
@@ -135,23 +137,27 @@ impl AtlasApp {
                                     .text_color(p.text)
                                     .child("非道具掉落物解锁分析（饰品 / 胶囊 / 塔罗与卡牌 / 符文与魂石 / 箱子掉落）"),
                             )
-                            .child(pill(
-                                &if has_save {
-                                    let unlocked_n = all.iter().filter(|u| u.unlocked == Some(true)).count();
+                            .child(motion::vektor_status_pill(
+                                if has_save {
+                                    let unlocked_n =
+                                        all.iter().filter(|u| u.unlocked == Some(true)).count();
                                     format!("已解锁 {unlocked_n} / {}", all.len())
                                 } else {
                                     format!("共收录 {} 项需解锁掉落物", all.len())
                                 },
                                 p.accent,
                                 p.accent_soft,
+                                p.accent,
                             )),
                     )
                     .child(
                         div()
                             .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .flex_wrap()
+                            .items_stretch()
                             .gap(px(8.))
                             .children(UnlockableCategory::ALL.into_iter().map(|cat| {
                                 let total_c = all.iter().filter(|u| u.category == cat).count();
@@ -163,7 +169,7 @@ impl AtlasApp {
                                 div()
                                     .id(SharedString::from(format!("unl-kpi-{cat:?}")))
                                     .flex_1()
-                                    .min_w(px(130.))
+                                    .min_w(px(110.))
                                     .cursor_pointer()
                                     .p(px(10.))
                                     .rounded(px(12.))
@@ -188,6 +194,7 @@ impl AtlasApp {
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(if active { p.accent } else { p.text })
+                                            .truncate()
                                             .child(cat.display_zh()),
                                     )
                                     .child(
@@ -207,6 +214,7 @@ impl AtlasApp {
             // 搜索与状态筛选栏
             .child(
                 div()
+                    .relative()
                     .p(px(14.))
                     .rounded(px(14.))
                     .bg(p.card)
@@ -216,6 +224,7 @@ impl AtlasApp {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
                     .child(
                         div()
                             .flex()
@@ -301,8 +310,10 @@ impl AtlasApp {
                         let single = row.len() == 1;
                         let row_el = div()
                             .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
+                            .items_stretch()
                             .gap(px(10.))
                             .children(row.into_iter().map(|u| self.render_unlockable_card(u, p, cx)))
                             .when(single, |el| el.child(div().flex_1().min_w_0()));
@@ -467,8 +478,10 @@ impl AtlasApp {
         let wiki_url = u.huiji_page.clone();
 
         div()
+            .relative()
             .flex_1()
             .min_w_0()
+            .h_full()
             .p(px(13.))
             .rounded(px(14.))
             .bg(p.card)
@@ -482,6 +495,7 @@ impl AtlasApp {
             .flex_row()
             .items_start()
             .gap(px(11.))
+            .child(motion::vektor_top_rim(0.0, cat_fg, 14.0))
             .child(icon_el)
             .child(
                 div()
@@ -494,6 +508,7 @@ impl AtlasApp {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap(px(6.))
@@ -527,12 +542,27 @@ impl AtlasApp {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(5.))
-                                    .child(pill(u.category.display_zh(), cat_fg, cat_bg))
+                                    .child(motion::vektor_status_pill(
+                                        u.category.display_zh(),
+                                        cat_fg,
+                                        cat_bg,
+                                        cat_fg,
+                                    ))
                                     .when_some(u.unlocked, |el, ok| {
                                         if ok {
-                                            el.child(pill("已解锁", p.success, p.success_soft))
+                                            el.child(motion::vektor_status_pill(
+                                                "已解锁",
+                                                p.success,
+                                                p.success_soft,
+                                                p.success,
+                                            ))
                                         } else {
-                                            el.child(pill("未解锁", p.danger, p.danger_soft))
+                                            el.child(motion::vektor_status_pill(
+                                                "未解锁",
+                                                p.danger,
+                                                p.danger_soft,
+                                                p.danger,
+                                            ))
                                         }
                                     }),
                             ),

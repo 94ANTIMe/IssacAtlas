@@ -40,6 +40,10 @@ pub struct AppPreferences {
     pub overlay_click_through: bool,
     #[serde(default = "default_true")]
     pub gamepad_enabled: bool,
+    #[serde(default)]
+    pub record_short_resets: bool,
+    #[serde(default = "default_true")]
+    pub auto_sync_mod_data: bool,
 }
 
 impl Default for AppPreferences {
@@ -61,6 +65,8 @@ impl Default for AppPreferences {
             overlay_auto_attach: true,
             overlay_click_through: true,
             gamepad_enabled: true,
+            record_short_resets: false,
+            auto_sync_mod_data: true,
         }
     }
 }
@@ -85,5 +91,26 @@ impl AppPreferences {
             path: path.to_path_buf(),
             source: e,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_legacy_preferences_with_new_v040_defaults() {
+        let legacy_json = r#"{
+            "last_save_path": null,
+            "last_account_id": null,
+            "last_slot": null,
+            "preferred_game_version": "repentance_plus",
+            "preferred_strategy": "quality4_first",
+            "custom_game_dir": null
+        }"#;
+        let prefs: AppPreferences = serde_json::from_str(legacy_json).unwrap();
+        assert!(!prefs.record_short_resets);
+        assert!(prefs.auto_sync_mod_data);
+        assert!(prefs.auto_watch_save);
     }
 }

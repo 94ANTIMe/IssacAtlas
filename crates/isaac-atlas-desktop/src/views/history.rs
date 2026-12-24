@@ -31,6 +31,7 @@ impl AtlasApp {
         }
 
         div()
+            .relative()
             .w_full()
             .p(px(16.))
             .rounded(px(16.))
@@ -41,6 +42,7 @@ impl AtlasApp {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .child(motion::vektor_top_rim(0.0, p.success, 16.0))
             .child(
                 div()
                     .flex()
@@ -51,12 +53,18 @@ impl AtlasApp {
                     .gap(px(8.))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.))
-                            .child(pill("本局刚收获战报", p.success, p.success_soft))
+                            .child(motion::vektor_status_pill(
+                                "本局刚收获战报",
+                                p.success,
+                                p.success_soft,
+                                p.success,
+                            ))
                             .child(
                                 div()
                                     .text_sm()
@@ -267,6 +275,7 @@ impl AtlasApp {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
@@ -274,6 +283,7 @@ impl AtlasApp {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
                             .child(
@@ -283,10 +293,11 @@ impl AtlasApp {
                                     .text_color(p.text)
                                     .child("死神（Dead God）综合进度"),
                             )
-                            .child(pill(
-                                &format!("{:.1}%", dg.overall_percent),
+                            .child(motion::vektor_status_pill(
+                                format!("{:.1}%", dg.overall_percent),
                                 p.accent,
                                 p.accent_soft,
+                                p.accent,
                             )),
                     )
                     .child(
@@ -382,7 +393,7 @@ impl AtlasApp {
         let stat_tile = |title: &'static str, val: String, sub: &'static str, accent: Rgba| {
             div()
                 .flex_1()
-                .min_w(px(110.))
+                .min_w(px(95.))
                 .p(px(10.))
                 .rounded(px(12.))
                 .bg(p.card_alt)
@@ -395,6 +406,7 @@ impl AtlasApp {
                     div()
                         .text_xs()
                         .text_color(p.text_muted)
+                        .truncate()
                         .child(title),
                 )
                 .child(
@@ -408,6 +420,7 @@ impl AtlasApp {
                     div()
                         .text_xs()
                         .text_color(p.text_muted)
+                        .truncate()
                         .child(sub),
                 )
         };
@@ -428,8 +441,10 @@ impl AtlasApp {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
                             .text_base()
@@ -521,28 +536,38 @@ impl AtlasApp {
                 .flex_wrap()
                 .items_stretch()
                 .gap(px(14.))
-                .child(div().flex_1().min_w(px(320.)).child(
-                    motion::with_bento_entrance(
-                        "ov-deadgod",
-                        epoch,
-                        120,
-                        p.comet_accent,
-                        16.0,
-                        true,
-                        left_card,
-                    ),
-                ))
-                .child(div().flex_1().min_w(px(320.)).child(
-                    motion::with_bento_entrance(
-                        "ov-counters",
-                        epoch,
-                        160,
-                        p.comet_accent,
-                        16.0,
-                        false,
-                        right_card,
-                    ),
-                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(320.))
+                        .flex()
+                        .flex_col()
+                        .child(motion::with_bento_entrance(
+                            "ov-deadgod",
+                            epoch,
+                            120,
+                            p.comet_accent,
+                            16.0,
+                            true,
+                            left_card,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(320.))
+                        .flex()
+                        .flex_col()
+                        .child(motion::with_bento_entrance(
+                            "ov-counters",
+                            epoch,
+                            160,
+                            p.comet_accent,
+                            16.0,
+                            true,
+                            right_card,
+                        )),
+                )
                 .into_any_element(),
         )
     }
@@ -556,8 +581,10 @@ impl AtlasApp {
         let entries = self.state.timeline.clone();
         let modal = div()
             .id("timeline-modal-card")
+            .relative()
             .w(px(680.))
-            .max_h(px(600.))
+            .max_w_full()
+            .max_h(px(520.))
             .rounded(px(20.))
             .bg(p.card)
             .border_1()
@@ -567,6 +594,7 @@ impl AtlasApp {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(motion::vektor_top_rim(0.0, p.comet_accent, 20.0))
             .child(
                 div()
                     .px(px(20.))
@@ -575,8 +603,10 @@ impl AtlasApp {
                     .border_color(p.border)
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex()
@@ -590,10 +620,11 @@ impl AtlasApp {
                                     .text_color(p.text)
                                     .child("存档进度时间线"),
                             )
-                            .child(pill(
-                                &format!("共 {} 条记录", entries.len()),
+                            .child(motion::vektor_status_pill(
+                                format!("共 {} 条记录", entries.len()),
                                 p.info,
                                 p.info_soft,
+                                p.info,
                             )),
                     )
                     .child(
@@ -619,7 +650,7 @@ impl AtlasApp {
                 div()
                     .id("timeline-scroll")
                     .flex_1()
-                    .min_h(px(220.))
+                    .min_h(px(160.))
                     .overflow_y_scroll()
                     .p(px(18.))
                     .flex()
@@ -719,6 +750,7 @@ impl AtlasApp {
             .id("timeline-modal-scrim")
             .absolute()
             .inset_0()
+            .p(px(16.))
             .bg(p.scrim)
             .flex()
             .items_center()

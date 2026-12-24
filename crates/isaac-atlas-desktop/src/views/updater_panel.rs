@@ -3,9 +3,10 @@
 use gpui_kit::{prelude::*, *};
 use isaac_atlas_core::{APP_VERSION, DEFAULT_GITHUB_RELEASES_PAGE_URL, DEFAULT_GITHUB_REPO};
 
+use crate::motion;
 use crate::platform::{icons_dir, open_external, update_script_path, updates_dir};
 use crate::style::Palette;
-use crate::ui::{pill, AtlasApp};
+use crate::ui::AtlasApp;
 
 impl AtlasApp {
     pub(crate) fn render_update_center(
@@ -28,6 +29,7 @@ impl AtlasApp {
 
         // 左侧 Bento：热更新（零重启）
         let hot_card = div()
+            .relative()
             .flex_1()
             .min_w(px(330.))
             .p(px(18.))
@@ -39,10 +41,12 @@ impl AtlasApp {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
@@ -50,6 +54,7 @@ impl AtlasApp {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
                             .child(
@@ -59,9 +64,19 @@ impl AtlasApp {
                                     .text_color(p.text)
                                     .child("热更新（无需重启）"),
                             )
-                            .child(pill("零重启生效", p.success, p.success_soft)),
+                            .child(motion::vektor_status_pill(
+                                "零重启生效",
+                                p.success,
+                                p.success_soft,
+                                p.success,
+                            )),
                     )
-                    .child(pill(&cat.meta.data_version, p.info, p.info_soft)),
+                    .child(motion::vektor_status_pill(
+                        cat.meta.data_version.clone(),
+                        p.info,
+                        p.info_soft,
+                        p.info,
+                    )),
             )
             .child(
                 div()
@@ -195,6 +210,7 @@ impl AtlasApp {
 
         // 右侧 Bento：冷更新（应用本体升级 & 回滚）
         let cold_card = div()
+            .relative()
             .flex_1()
             .min_w(px(330.))
             .p(px(18.))
@@ -206,10 +222,12 @@ impl AtlasApp {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
@@ -217,6 +235,7 @@ impl AtlasApp {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
                             .child(
@@ -226,7 +245,12 @@ impl AtlasApp {
                                     .text_color(p.text)
                                     .child("冷更新（程序本体升级）"),
                             )
-                            .child(pill(&format!("当前 v{APP_VERSION}"), p.accent, p.accent_soft)),
+                            .child(motion::vektor_status_pill(
+                                format!("当前 v{APP_VERSION}"),
+                                p.accent,
+                                p.accent_soft,
+                                p.accent,
+                            )),
                     )
                     .child(
                         div()
@@ -521,10 +545,11 @@ impl AtlasApp {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .items_stretch()
+                    .items_start()
                     .gap(px(14.))
                     .child(hot_card)
                     .child(cold_card),

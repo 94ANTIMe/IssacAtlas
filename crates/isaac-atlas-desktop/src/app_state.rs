@@ -1,36 +1,42 @@
 //! IsaacAtlas 桌面端完整状态机（复用 isaac-atlas-core 全部解析、资料库与分析逻辑）。
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use isaac_atlas_core::{
     analyze_save, append_timeline_entry, apply_save_patch_bytes, backup_and_write_save_atomic,
     build_preset_patch, build_uncollected_farming_plan_filtered, clone_save_to_path,
-    compare_reports, create_backup, delete_backup, diff_snapshots, discover_local_machine,
-    extract_item_tags, has_catalog_hot_rollback, hot_apply_catalog_file, hot_rollback_catalog,
-    list_backups, list_cold_rollbacks, load_catalog_from_file, load_embedded_catalog,
-    load_last_cold_update_status, load_timeline, normalize_search_aliases, parse_effect_query,
-    parse_save_file, restore_backup, validate_candidate_catalog, validate_last_selection,
-    AnalysisReport, AnalyzedItem, AppPreferences, BackupRecord, Catalog, ChecklistLayout,
-    ColdRollbackEntry, DiscoveryResult, EditorPreset, EffectTag, FarmingGuideReport, GameVersion,
-    GoalRef, ItemState, LastColdUpdateStatus, LiveRadarTracker, LiveRunState, MarkCompletion,
-    MarkKind, ParsedEffectQuery, ProgressTimelineEntry, RouteStrategy, RunRecapDiff,
+    collect_mod_saved_runs, compare_reports, create_backup, delete_backup, diff_snapshots,
+    discover_local_machine, extract_item_tags, extract_lua_run_records_from_log,
+    has_catalog_hot_rollback, hot_apply_catalog_file, hot_rollback_catalog,
+    inspect_mod_environment, install_or_update_hud_mod, list_backups, list_cold_rollbacks,
+    load_catalog_from_file, load_embedded_catalog, load_last_cold_update_status, load_run_history,
+    load_timeline, merge_run_records, normalize_search_aliases, parse_effect_query,
+    parse_save_file, restore_backup, save_run_history, summarize_run_history,
+    sync_save_snapshot_to_mod, uninstall_hud_mod, validate_candidate_catalog,
+    validate_last_selection, AnalysisReport, AnalyzedItem, AppPreferences, BackupRecord, Catalog,
+    ChecklistLayout, ColdRollbackEntry, DiscoveryResult, EditorPreset, EffectTag,
+    FarmingGuideReport, GameVersion, GoalRef, ItemState, LastColdUpdateStatus, LiveRadarTracker,
+    LiveRunState, MarkCompletion, MarkKind, ModEnvironmentStatus, ParsedEffectQuery,
+    ProgressTimelineEntry, RouteStrategy, RunHistorySummary, RunOutcome, RunRecapDiff, RunRecord,
     SaveComparisonReport, SavePatch, SaveSnapshot, SaveSource, SaveStats, UnlockableCategory,
     UpdateCheckResult, CHALLENGES,
 };
 
 use crate::gamepad::GamepadKind;
-use crate::overlay::{
-    check_options_ini_exclusive_fullscreen, disable_exclusive_fullscreen_in_options_ini,
-    GameWindowInfo,
-};
-
 use crate::platform::{
-    backups_dir, boss_icon_path, char_icon_path, cli_dropped_dat_path, count_existing_icon_pngs,
-    external_catalog_candidate_paths, history_file_path, resolve_item_icon_png,
-    synced_catalog_path, trinket_icon_path, updates_dir, UpdateScriptOutcome,
+    backups_dir, build_icon_cache as scan_all_icons_once, bundled_mod_source_dir,
+    cli_dropped_dat_path, external_catalog_candidate_paths, history_file_path,
+    synced_catalog_path, updates_dir, UpdateScriptOutcome,
+};
+use crate::run_summary_card::{
+    format_run_duration, render_run_summary_card_png, RunStatsSnapshot as CardStatsSnapshot,
+    RunSummaryBossKill, RunSummaryCardInput, RunSummaryFloorVisit, RunSummaryItem,
+    RunSummaryOutcome, RunSummaryTrinket,
 };
 use crate::style::AppTheme;
 
@@ -41,17 +47,19 @@ pub enum ActiveTab {
     Characters,
     Achievements,
     Planner,
+    RunHistory,
     Workshop,
     Settings,
 }
 
 impl ActiveTab {
-    pub const ALL: [ActiveTab; 7] = [
+    pub const ALL: [ActiveTab; 8] = [
         ActiveTab::Overview,
         ActiveTab::Items,
         ActiveTab::Characters,
         ActiveTab::Achievements,
         ActiveTab::Planner,
+        ActiveTab::RunHistory,
         ActiveTab::Workshop,
         ActiveTab::Settings,
     ];
@@ -63,6 +71,7 @@ impl ActiveTab {
             ActiveTab::Characters => "角色标记",
             ActiveTab::Achievements => "成就与挑战",
             ActiveTab::Planner => "下一局推荐",
+            ActiveTab::RunHistory => "对局战史",
             ActiveTab::Workshop => "存档工坊",
             ActiveTab::Settings => "数据与设置",
         }
@@ -75,8 +84,28 @@ impl ActiveTab {
             ActiveTab::Characters => "03",
             ActiveTab::Achievements => "04",
             ActiveTab::Planner => "05",
-            ActiveTab::Workshop => "06",
-            ActiveTab::Settings => "07",
+            ActiveTab::RunHistory => "06",
+            ActiveTab::Workshop => "07",
+            ActiveTab::Settings => "08",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcomeFilter {
+    All,
+    Victory,
+    Defeat,
+    Reset,
+}
+
+impl RunOutcomeFilter {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            RunOutcomeFilter::All => "全部结局",
+            RunOutcomeFilter::Victory => "通关胜利",
+            RunOutcomeFilter::Defeat => "阵亡",
+            RunOutcomeFilter::Reset => "重开",
         }
     }
 }
@@ -92,13 +121,6 @@ pub enum ItemsViewMode {
 pub enum PlannerViewMode {
     Routes,
     GoalWizard,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompanionViewMode {
-    LiveRadar,
-    PinnedGaps,
-    Routes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,20 +323,28 @@ pub struct AtlasDesktopState {
     pub timeline: Vec<ProgressTimelineEntry>,
     pub show_timeline_modal: bool,
 
-    // 迷你伴侣 / 游戏内实时雷达覆层与手柄状态
-    pub companion_topmost: bool,
-    pub companion_rec_index: usize,
-    pub companion_mode: CompanionViewMode,
-    pub companion_pinned_index: usize,
+    // 游戏内原生 Lua Mod HUD 桥接与对局战史状态
+    pub mod_env: ModEnvironmentStatus,
+    pub mod_action_feedback: Option<(bool, String)>,
+    pub run_history: Vec<RunRecord>,
+    pub runs_history_path: PathBuf,
+    pub selected_run_id: Option<String>,
+    pub run_filter_outcome: RunOutcomeFilter,
+    pub run_filter_char: Option<u8>,
+    pub run_search_query: String,
+    pub run_hide_short_resets: bool,
+    pub run_export_privacy_mask: bool,
+    pub run_export_status: Option<(bool, String, Option<PathBuf>)>,
+
+    // 实时只读状态与手柄状态（无 Win32 悬浮窗，游戏内由原生 Lua Mod 接管）
     pub radar_tracker: LiveRadarTracker,
     pub live_run: LiveRunState,
-    pub overlay_open: bool,
-    pub overlay_interactive: bool,
-    pub overlay_focus_idx: usize,
-    pub last_game_window: Option<GameWindowInfo>,
-    pub exclusive_fullscreen_opt: Option<(PathBuf, bool)>,
     pub gamepad_kind: Option<GamepadKind>,
-    pub gamepad_r1_ready: bool,
+
+    // 性能缓存（O(1) 道具查找 + 过滤列表记忆化）
+    pub data_epoch: u64,
+    pub catalog_item_index: HashMap<u32, usize>,
+    pub filtered_items_cache: RefCell<Option<(u64, Vec<DisplayItem>)>>,
 
     // 热 / 冷更新中心状态
     pub watched_catalog_mtime: Option<SystemTime>,
@@ -367,12 +397,14 @@ impl AtlasDesktopState {
 
         let (catalog, catalog_origin) = load_best_catalog();
         let all_pools = collect_all_pools(&catalog);
+        let catalog_item_index = build_catalog_item_index(&catalog);
         let item_ids: Vec<u32> = catalog.items.iter().map(|i| i.id).collect();
-        let icon_paths = build_icon_cache(&item_ids);
-        let icon_count_present = count_existing_icon_pngs(&item_ids);
-        let char_icon_paths = build_char_icon_cache();
-        let boss_icon_paths = build_boss_icon_cache();
-        let trinket_icon_paths = build_trinket_icon_cache(&catalog);
+        let icon_cache = scan_all_icons_once();
+        let icon_count_present = icon_cache.count_existing_items(&item_ids);
+        let icon_paths = icon_cache.items;
+        let char_icon_paths = icon_cache.chars;
+        let boss_icon_paths = icon_cache.bosses;
+        let trinket_icon_paths = icon_cache.trinkets;
 
         let discovery = discover_local_machine();
         let expanded_account_id = prefs
@@ -381,6 +413,9 @@ impl AtlasDesktopState {
             .or_else(|| discovery.accounts.first().map(|a| a.id.clone()));
         let backups = list_backups(&backups_dir());
         let timeline = load_timeline(&history_file_path());
+        let runs_history_path = base_dir.join("runs_history.json");
+        let mut run_history = load_run_history(&runs_history_path);
+        let mod_env = inspect_mod_environment(bundled_mod_source_dir().as_deref());
         let upd_dir = updates_dir();
         let last_cold_update = load_last_cold_update_status(&upd_dir);
         let cold_rollbacks = list_cold_rollbacks(&upd_dir);
@@ -388,10 +423,17 @@ impl AtlasDesktopState {
         let watched_catalog_mtime = fs::metadata(synced_catalog_path())
             .ok()
             .and_then(|m| m.modified().ok());
-        let default_companion_mode = CompanionViewMode::LiveRadar;
         let radar_tracker = LiveRadarTracker::new();
-        let exclusive_fullscreen_opt = check_options_ini_exclusive_fullscreen();
         let live_run = radar_tracker.state.clone();
+
+        if let Some(game_dir) = mod_env.game_dir.as_ref() {
+            let from_mod = collect_mod_saved_runs(game_dir, &catalog, None);
+            if merge_run_records(&mut run_history, from_mod) > 0 {
+                let _ = save_run_history(&runs_history_path, &run_history);
+            }
+        }
+        let selected_run_id = run_history.first().map(|r| r.run_id.clone());
+        let run_hide_short_resets = !prefs.record_short_resets;
 
         let mut state = Self {
             active_tab: ActiveTab::Overview,
@@ -444,19 +486,23 @@ impl AtlasDesktopState {
             latest_run_recap: None,
             timeline,
             show_timeline_modal: false,
-            companion_topmost: true,
-            companion_rec_index: 0,
-            companion_mode: default_companion_mode,
-            companion_pinned_index: 0,
+            mod_env,
+            mod_action_feedback: None,
+            run_history,
+            runs_history_path,
+            selected_run_id,
+            run_filter_outcome: RunOutcomeFilter::All,
+            run_filter_char: None,
+            run_search_query: String::new(),
+            run_hide_short_resets,
+            run_export_privacy_mask: true,
+            run_export_status: None,
             radar_tracker,
             live_run,
-            overlay_open: false,
-            overlay_interactive: false,
-            overlay_focus_idx: 0,
-            last_game_window: None,
-            exclusive_fullscreen_opt,
             gamepad_kind: None,
-            gamepad_r1_ready: false,
+            data_epoch: 1,
+            catalog_item_index,
+            filtered_items_cache: RefCell::new(None),
             watched_catalog_mtime,
             checking_app_update: false,
             update_check_result: None,
@@ -480,7 +526,7 @@ impl AtlasDesktopState {
             boss_icon_paths,
             trinket_icon_paths,
             running_update: None,
-            update_log: "尚未运行 update.ps1。启动时若存在脚本且有缺失图标将自动在后台补全；也可在本页手动更新资料或重新补全图标。"
+            update_log: "便携包已内置全量 951 张离线图标与原生 HUD Lua Mod，无需在线补图；可在本页检查程序升级或热重载公开资料库。"
                 .into(),
             last_update_ok: None,
             status_message: "已加载离线公开资料库，可直接断网浏览图鉴或选择/拖入 DAT 存档分析。".into(),
@@ -536,6 +582,17 @@ impl AtlasDesktopState {
         );
     }
 
+    pub fn bump_data_epoch(&mut self) {
+        self.data_epoch = self.data_epoch.wrapping_add(1);
+        *self.filtered_items_cache.borrow_mut() = None;
+    }
+
+    fn rebuild_catalog_indexes(&mut self) {
+        self.all_pools = collect_all_pools(&self.catalog);
+        self.catalog_item_index = build_catalog_item_index(&self.catalog);
+        self.bump_data_epoch();
+    }
+
     /// 递增动效纪元，在导航/主题/策略/存档/翻页切换时触发 Bento 入场动画重播。
     pub fn bump_motion(&mut self) {
         self.motion_epoch = self.motion_epoch.wrapping_add(1);
@@ -583,8 +640,11 @@ impl AtlasDesktopState {
                 self.page_index = 0;
                 self.editor_patch.clear();
                 self.editor_feedback = None;
-                self.companion_rec_index = 0;
                 self.recompute_comparison();
+                self.bump_data_epoch();
+                if self.prefs.auto_sync_mod_data && self.mod_env.mod_installed {
+                    self.sync_snapshot_to_hud_mod_silent();
+                }
                 self.bump_motion();
 
                 self.status_message = match slot {
@@ -660,6 +720,7 @@ impl AtlasDesktopState {
                 self.prefs.preferred_game_version,
             ));
         }
+        self.bump_data_epoch();
     }
 
     /// 应用 `update.ps1` 运行结果：更新资料成功则重载并校验资料库；补图则刷新图标计数。
@@ -684,7 +745,7 @@ impl AtlasDesktopState {
                 }
                 self.catalog = new_catalog;
                 self.catalog_origin = origin;
-                self.all_pools = collect_all_pools(&self.catalog);
+                self.rebuild_catalog_indexes();
                 self.reanalyze_current();
                 self.refresh_icon_count();
                 self.watched_catalog_mtime = fs::metadata(synced_catalog_path())
@@ -753,7 +814,7 @@ impl AtlasDesktopState {
         }
         self.catalog = candidate;
         self.catalog_origin = format!("热重载：{}", path.display());
-        self.all_pools = collect_all_pools(&self.catalog);
+        self.rebuild_catalog_indexes();
         self.reanalyze_current();
         self.refresh_icon_count();
         self.has_hot_catalog_rollback = has_catalog_hot_rollback(&upd_dir);
@@ -773,7 +834,7 @@ impl AtlasDesktopState {
             Ok(new_cat) => {
                 self.catalog = new_cat;
                 self.catalog_origin = format!("热更新导入：{}", target.display());
-                self.all_pools = collect_all_pools(&self.catalog);
+                self.rebuild_catalog_indexes();
                 self.reanalyze_current();
                 self.refresh_icon_count();
                 self.watched_catalog_mtime = fs::metadata(&target)
@@ -805,7 +866,7 @@ impl AtlasDesktopState {
             Ok(prev_cat) => {
                 self.catalog = prev_cat;
                 self.catalog_origin = format!("已热回滚：{}", target.display());
-                self.all_pools = collect_all_pools(&self.catalog);
+                self.rebuild_catalog_indexes();
                 self.reanalyze_current();
                 self.refresh_icon_count();
                 self.watched_catalog_mtime = fs::metadata(&target)
@@ -829,11 +890,12 @@ impl AtlasDesktopState {
 
     pub fn refresh_icon_count(&mut self) {
         let item_ids: Vec<u32> = self.catalog.items.iter().map(|i| i.id).collect();
-        self.icon_paths = build_icon_cache(&item_ids);
-        self.icon_count_present = count_existing_icon_pngs(&item_ids);
-        self.char_icon_paths = build_char_icon_cache();
-        self.boss_icon_paths = build_boss_icon_cache();
-        self.trinket_icon_paths = build_trinket_icon_cache(&self.catalog);
+        let cache = scan_all_icons_once();
+        self.icon_count_present = cache.count_existing_items(&item_ids);
+        self.icon_paths = cache.items;
+        self.char_icon_paths = cache.chars;
+        self.boss_icon_paths = cache.bosses;
+        self.trinket_icon_paths = cache.trinkets;
     }
 
     pub fn trinket_icon_path_for(&self, trinket_id: u32) -> Option<&PathBuf> {
@@ -847,28 +909,29 @@ impl AtlasDesktopState {
     pub fn toggle_pin_goal(&mut self, goal: GoalRef) {
         if let Some(idx) = self.prefs.pinned_goals.iter().position(|g| g == &goal) {
             self.prefs.pinned_goals.remove(idx);
-            if self.prefs.pinned_goals.is_empty() {
-                self.companion_mode = CompanionViewMode::Routes;
-            }
         } else {
             self.prefs.pinned_goals.push(goal);
-            self.companion_mode = CompanionViewMode::PinnedGaps;
         }
         let _ = self.prefs.save(&self.prefs_path);
+        if self.prefs.auto_sync_mod_data && self.mod_env.mod_installed {
+            self.sync_snapshot_to_hud_mod_silent();
+        }
     }
 
     pub fn unpin_goal(&mut self, goal: &GoalRef) {
         self.prefs.pinned_goals.retain(|g| g != goal);
-        if self.prefs.pinned_goals.is_empty() {
-            self.companion_mode = CompanionViewMode::Routes;
-        }
         let _ = self.prefs.save(&self.prefs_path);
+        if self.prefs.auto_sync_mod_data && self.mod_env.mod_installed {
+            self.sync_snapshot_to_hud_mod_silent();
+        }
     }
 
     pub fn clear_pinned_goals(&mut self) {
         self.prefs.pinned_goals.clear();
-        self.companion_mode = CompanionViewMode::Routes;
         let _ = self.prefs.save(&self.prefs_path);
+        if self.prefs.auto_sync_mod_data && self.mod_env.mod_installed {
+            self.sync_snapshot_to_hud_mod_silent();
+        }
     }
 
     pub fn open_goal_wizard_for(&mut self, goal: GoalRef) {
@@ -884,44 +947,433 @@ impl AtlasDesktopState {
         let _ = self.prefs.save(&self.prefs_path);
     }
 
-    pub fn poll_live_radar(&mut self) -> bool {
-        let changed = self.radar_tracker.poll(
-            self.isaac_running,
-            self.report.as_ref(),
-            &self.catalog,
-        );
-        if changed {
-            self.live_run = self.radar_tracker.state.clone();
-        }
-        changed
-    }
-
-    pub fn toggle_overlay_auto_attach(&mut self) {
-        self.prefs.overlay_auto_attach = !self.prefs.overlay_auto_attach;
-        let _ = self.prefs.save(&self.prefs_path);
-    }
-
-    pub fn toggle_overlay_click_through(&mut self) {
-        self.prefs.overlay_click_through = !self.prefs.overlay_click_through;
-        let _ = self.prefs.save(&self.prefs_path);
-    }
-
     pub fn toggle_gamepad_enabled(&mut self) {
         self.prefs.gamepad_enabled = !self.prefs.gamepad_enabled;
         let _ = self.prefs.save(&self.prefs_path);
     }
 
-    pub fn fix_exclusive_fullscreen(&mut self) {
-        if let Some((path, _)) = self.exclusive_fullscreen_opt.clone() {
-            match disable_exclusive_fullscreen_in_options_ini(&path) {
-                Ok(()) => {
-                    self.exclusive_fullscreen_opt = Some((path, false));
-                    self.status_message =
-                        "已将 options.ini 切换为无边框全屏（UseExclusiveFullscreen=0），重启游戏后游戏内覆层即可稳定叠加。".into();
+    pub fn toggle_auto_sync_mod(&mut self) {
+        self.prefs.auto_sync_mod_data = !self.prefs.auto_sync_mod_data;
+        let _ = self.prefs.save(&self.prefs_path);
+    }
+
+    pub fn toggle_record_short_resets(&mut self) {
+        self.prefs.record_short_resets = !self.prefs.record_short_resets;
+        self.run_hide_short_resets = !self.prefs.record_short_resets;
+        let _ = self.prefs.save(&self.prefs_path);
+    }
+
+    pub fn refresh_mod_environment(&mut self) {
+        self.mod_env = inspect_mod_environment(bundled_mod_source_dir().as_deref());
+    }
+
+    fn pinned_goal_labels_for_mod(&self) -> Vec<String> {
+        self.prefs
+            .pinned_goals
+            .iter()
+            .map(|g| match g {
+                GoalRef::Item(id) => self
+                    .catalog_item_index
+                    .get(id)
+                    .and_then(|&idx| self.catalog.items.get(idx))
+                    .map(|it| format!("道具 {}", it.name_zh))
+                    .unwrap_or_else(|| format!("道具 C{id}")),
+                GoalRef::Unlockable(uid) => self
+                    .catalog
+                    .unlockables
+                    .iter()
+                    .find(|u| u.id == *uid)
+                    .map(|u| format!("掉落 {}", u.name_zh))
+                    .unwrap_or_else(|| uid.clone()),
+                GoalRef::Character(cid) => self
+                    .catalog
+                    .characters
+                    .iter()
+                    .find(|c| c.id == *cid)
+                    .map(|c| format!("角色 {}", c.name_zh))
+                    .unwrap_or_else(|| format!("角色 #{cid}")),
+                GoalRef::Challenge(cid) => CHALLENGES
+                    .iter()
+                    .find(|c| c.id == *cid)
+                    .map(|c| format!("挑战 {}", c.name_zh))
+                    .unwrap_or_else(|| format!("挑战 #{cid}")),
+                GoalRef::Achievement(aid) => self
+                    .catalog
+                    .achievements
+                    .iter()
+                    .find(|a| a.id == *aid)
+                    .map(|a| format!("成就 {}", a.name_zh))
+                    .unwrap_or_else(|| format!("成就 #{aid}")),
+            })
+            .collect()
+    }
+
+    pub fn sync_snapshot_to_hud_mod_silent(&mut self) {
+        let (Some(game_dir), Some(report)) = (self.mod_env.game_dir.clone(), self.report.as_ref())
+        else {
+            return;
+        };
+        if !self.mod_env.mod_installed {
+            return;
+        }
+        let pinned = self.pinned_goal_labels_for_mod();
+        if sync_save_snapshot_to_mod(&game_dir, report, &self.catalog, &pinned).is_ok() {
+            self.refresh_mod_environment();
+        }
+    }
+
+    pub fn install_or_update_hud_mod_action(&mut self) {
+        let Some(src) = bundled_mod_source_dir() else {
+            self.mod_action_feedback = Some((
+                false,
+                "未找到随包内置的 mods/isaac_atlas_hud 模组源码目录。".into(),
+            ));
+            return;
+        };
+        self.refresh_mod_environment();
+        let Some(game_dir) = self.mod_env.game_dir.clone() else {
+            self.mod_action_feedback = Some((
+                false,
+                "未自动探测到 Steam《以撒的结合》安装目录，请先启动一次游戏后再试。".into(),
+            ));
+            return;
+        };
+        match install_or_update_hud_mod(&src, &game_dir) {
+            Ok(dst) => {
+                self.refresh_mod_environment();
+                if let Some(report) = self.report.as_ref() {
+                    let pinned = self.pinned_goal_labels_for_mod();
+                    let _ = sync_save_snapshot_to_mod(&game_dir, report, &self.catalog, &pinned);
+                    self.refresh_mod_environment();
                 }
-                Err(e) => {
-                    self.last_error = Some(e);
+                let mcm_tip = if self.mod_env.mcm_installed {
+                    "已检测到前置 MCM (2494192799)，进游戏后按 L 键即可在菜单中自由调整 HUD。"
+                } else {
+                    "提示：尚未检测到前置 Mod Config Menu (2494192799)，推荐订阅以随时调整 HUD 坐标与开关。"
+                };
+                let msg = format!(
+                    "已安装/更新原生 HUD 模组至 {}。{}",
+                    dst.display(),
+                    mcm_tip
+                );
+                self.status_message = msg.clone();
+                self.mod_action_feedback = Some((true, msg));
+            }
+            Err(e) => {
+                self.mod_action_feedback = Some((false, format!("安装原生 HUD 模组失败：{e}")));
+            }
+        }
+    }
+
+    pub fn sync_snapshot_to_hud_mod_action(&mut self) {
+        self.refresh_mod_environment();
+        let Some(game_dir) = self.mod_env.game_dir.clone() else {
+            self.mod_action_feedback = Some((false, "未探测到游戏安装目录。".into()));
+            return;
+        };
+        if !self.mod_env.mod_installed {
+            self.mod_action_feedback = Some((false, "请先点击「一键安装原生 HUD 模组」。".into()));
+            return;
+        }
+        let Some(report) = self.report.as_ref() else {
+            self.mod_action_feedback = Some((false, "请先在左侧加载一份本机存档再同步缺口。".into()));
+            return;
+        };
+        let pinned = self.pinned_goal_labels_for_mod();
+        match sync_save_snapshot_to_mod(&game_dir, report, &self.catalog, &pinned) {
+            Ok(_) => {
+                self.refresh_mod_environment();
+                let msg = format!(
+                    "已将当前存档缺失红标、已收集图鉴与 {} 个置顶目标同步至游戏内原生 HUD。",
+                    pinned.len()
+                );
+                self.status_message = msg.clone();
+                self.mod_action_feedback = Some((true, msg));
+            }
+            Err(e) => {
+                self.mod_action_feedback = Some((false, format!("同步存档缺口失败：{e}")));
+            }
+        }
+    }
+
+    pub fn uninstall_hud_mod_action(&mut self) {
+        self.refresh_mod_environment();
+        let Some(game_dir) = self.mod_env.game_dir.clone() else {
+            self.mod_action_feedback = Some((false, "未探测到游戏安装目录。".into()));
+            return;
+        };
+        match uninstall_hud_mod(&game_dir) {
+            Ok(()) => {
+                self.refresh_mod_environment();
+                let msg = "已卸载 IsaacAtlas 原生 HUD 模组（不会影响你的其他 Mod 与历史战史数据）。".into();
+                self.status_message = msg;
+                self.mod_action_feedback = Some((true, self.status_message.clone()));
+            }
+            Err(e) => {
+                self.mod_action_feedback = Some((false, format!("卸载失败：{e}")));
+            }
+        }
+    }
+
+    pub fn import_mod_runs_now(&mut self) -> usize {
+        let mut incoming: Vec<RunRecord> = Vec::new();
+        if let Some(game_dir) = self.mod_env.game_dir.as_ref() {
+            incoming.extend(collect_mod_saved_runs(
+                game_dir,
+                &self.catalog,
+                self.report.as_ref(),
+            ));
+        }
+        if let Some(log_path) = self.radar_tracker.log_path.as_ref() {
+            if let Ok(bytes) = fs::read(log_path) {
+                let tail = if bytes.len() > 512 * 1024 {
+                    &bytes[bytes.len() - 512 * 1024..]
+                } else {
+                    &bytes
+                };
+                let text = String::from_utf8_lossy(tail);
+                incoming.extend(extract_lua_run_records_from_log(
+                    &text,
+                    &self.catalog,
+                    self.report.as_ref(),
+                ));
+            }
+        }
+        let added = merge_run_records(&mut self.run_history, incoming);
+        if added > 0 {
+            let _ = save_run_history(&self.runs_history_path, &self.run_history);
+            if self.selected_run_id.is_none() {
+                self.selected_run_id = self.run_history.first().map(|r| r.run_id.clone());
+            }
+            self.status_message = format!("已自动导入 {added} 条新完成的对局战史记录。");
+        }
+        added
+    }
+
+    pub fn apply_incoming_run_records(&mut self, incoming: Vec<RunRecord>) -> usize {
+        if incoming.is_empty() {
+            return 0;
+        }
+        let added = merge_run_records(&mut self.run_history, incoming);
+        if added > 0 {
+            let _ = save_run_history(&self.runs_history_path, &self.run_history);
+            if self.selected_run_id.is_none() {
+                self.selected_run_id = self.run_history.first().map(|r| r.run_id.clone());
+            }
+            self.status_message = format!("对局结束：已自动收录 {added} 条完整战史总结。");
+        }
+        added
+    }
+
+    pub fn run_history_summary(&self) -> RunHistorySummary {
+        let filtered: Vec<RunRecord> = self
+            .filtered_run_history()
+            .into_iter()
+            .cloned()
+            .collect();
+        summarize_run_history(&filtered)
+    }
+
+    pub fn filtered_run_history(&self) -> Vec<&RunRecord> {
+        let kw = normalize_search_aliases(&self.run_search_query);
+        self.run_history
+            .iter()
+            .filter(|run| {
+                if self.run_hide_short_resets && run.is_short_reset {
+                    return false;
                 }
+                let out_ok = match self.run_filter_outcome {
+                    RunOutcomeFilter::All => true,
+                    RunOutcomeFilter::Victory => run.outcome.is_victory(),
+                    RunOutcomeFilter::Defeat => run.outcome.is_defeat(),
+                    RunOutcomeFilter::Reset => run.outcome.is_reset(),
+                };
+                let char_ok = self
+                    .run_filter_char
+                    .map(|cid| run.character_id == cid)
+                    .unwrap_or(true);
+                let kw_ok = if kw.is_empty() {
+                    true
+                } else {
+                    run.seed.to_ascii_lowercase().contains(&kw)
+                        || run.character_name_zh.to_ascii_lowercase().contains(&kw)
+                        || run.outcome.display_zh().to_ascii_lowercase().contains(&kw)
+                        || run.items.iter().any(|it| {
+                            it.name_zh.to_ascii_lowercase().contains(&kw)
+                                || it.name_en.to_ascii_lowercase().contains(&kw)
+                        })
+                        || run.floors.iter().any(|fl| {
+                            fl.floor_name_zh.to_ascii_lowercase().contains(&kw)
+                                || fl
+                                    .bosses
+                                    .iter()
+                                    .any(|b| b.name_zh.to_ascii_lowercase().contains(&kw))
+                        })
+                };
+                out_ok && char_ok && kw_ok
+            })
+            .collect()
+    }
+
+    pub fn selected_run_record(&self) -> Option<&RunRecord> {
+        let list = self.filtered_run_history();
+        if let Some(id) = self.selected_run_id.as_deref() {
+            if let Some(found) = list.iter().find(|r| r.run_id == id) {
+                return Some(*found);
+            }
+        }
+        list.first().copied()
+    }
+
+    pub fn export_selected_run_summary_png(&mut self) {
+        let Some(run) = self.selected_run_record().cloned() else {
+            self.run_export_status = Some((false, "暂无可导出的对局战史记录。".into(), None));
+            return;
+        };
+        let export_dir = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("IsaacAtlas")
+            .join("exports");
+        let _ = fs::create_dir_all(&export_dir);
+        let safe_seed = run
+            .seed
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>();
+        let filename = format!(
+            "IsaacAtlas_Run_{}_{}.png",
+            if safe_seed.is_empty() { "RUN" } else { &safe_seed },
+            run.recorded_at_unix
+        );
+        let out_path = export_dir.join(filename);
+
+        let hearts_label = {
+            let mut parts = Vec::new();
+            if run.stats.max_red_hearts > 0 {
+                parts.push(format!(
+                    "{}/{}红",
+                    run.stats.red_hearts as f32 / 2.0,
+                    run.stats.max_red_hearts as f32 / 2.0
+                ));
+            }
+            if run.stats.soul_hearts > 0 {
+                parts.push(format!("{}魂", run.stats.soul_hearts as f32 / 2.0));
+            }
+            if run.stats.black_hearts > 0 {
+                parts.push(format!("{}黑", run.stats.black_hearts as f32 / 2.0));
+            }
+            if run.stats.bone_hearts > 0 {
+                parts.push(format!("{}骨", run.stats.bone_hearts));
+            }
+            if parts.is_empty() {
+                "—".to_string()
+            } else {
+                parts.join(" + ")
+            }
+        };
+
+        let outcome = match &run.outcome {
+            RunOutcome::Victory { .. } => RunSummaryOutcome::Victory,
+            RunOutcome::Defeat { .. } => RunSummaryOutcome::Defeat,
+            RunOutcome::Reset => RunSummaryOutcome::Restart,
+        };
+        let final_dest = match &run.outcome {
+            RunOutcome::Victory { ending } if !ending.is_empty() => Some(format!("击败 {ending}")),
+            RunOutcome::Defeat { killed_by } if !killed_by.is_empty() => {
+                Some(format!("阵亡于 {killed_by}"))
+            }
+            _ => run.floors.last().map(|f| f.floor_name_zh.clone()),
+        };
+
+        let input = RunSummaryCardInput {
+            outcome,
+            character_name: run.character_name_zh.clone(),
+            character_icon_path: self.char_icon_path_for(run.character_id as u32).cloned(),
+            seed: run.seed.clone(),
+            difficulty: run.difficulty_zh.clone(),
+            duration_secs: run.duration_secs as u64,
+            recorded_at: run.recorded_at_text.clone(),
+            final_destination_zh: final_dest,
+            stats: CardStatsSnapshot {
+                speed: run.stats.speed,
+                tears: run.stats.tears,
+                damage: run.stats.damage,
+                range: run.stats.range,
+                shot_speed: run.stats.shot_speed,
+                luck: run.stats.luck,
+                devil_chance: run.stats.devil_chance,
+                angel_chance: run.stats.angel_chance,
+                hearts_label,
+                coins: run.stats.coins as u32,
+                bombs: run.stats.bombs as u32,
+                keys: run.stats.keys as u32,
+            },
+            items: run
+                .items
+                .iter()
+                .map(|it| RunSummaryItem {
+                    id: it.id,
+                    name_zh: it.name_zh.clone(),
+                    quality: it.quality,
+                    icon_path: self.icon_path_for(it.id).cloned(),
+                    first_time_collected: it.first_time_collected,
+                })
+                .collect(),
+            trinkets: run
+                .trinkets
+                .iter()
+                .map(|t| RunSummaryTrinket {
+                    id: t.id,
+                    name_zh: if t.golden {
+                        format!("金·{}", t.name_zh)
+                    } else {
+                        t.name_zh.clone()
+                    },
+                    icon_path: self.trinket_icon_path_for(t.id).cloned(),
+                })
+                .collect(),
+            pockets: run.pockets.clone(),
+            floors: run
+                .floors
+                .iter()
+                .map(|fl| RunSummaryFloorVisit {
+                    floor_name_zh: fl.floor_name_zh.clone(),
+                    entered_at_label: format_run_duration(fl.entered_secs as u64),
+                    curse_zh: if fl.curse_zh.is_empty() {
+                        None
+                    } else {
+                        Some(fl.curse_zh.clone())
+                    },
+                    bosses: fl
+                        .bosses
+                        .iter()
+                        .map(|b| RunSummaryBossKill {
+                            name_zh: b.name_zh.clone(),
+                            timestamp_label: format_run_duration(b.killed_secs as u64),
+                            icon_path: None,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            theme: self.theme,
+            privacy_mask: self.run_export_privacy_mask,
+            save_label: self
+                .active_save_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(str::to_string),
+        };
+
+        match render_run_summary_card_png(&input, &out_path) {
+            Ok(saved) => {
+                let msg = format!("已导出对局总结长图 PNG：{}", saved.display());
+                self.status_message = msg.clone();
+                self.run_export_status = Some((true, msg, Some(saved)));
+            }
+            Err(e) => {
+                let msg = format!("导出对局总结图失败：{e}");
+                self.run_export_status = Some((false, msg, None));
             }
         }
     }
@@ -957,8 +1409,38 @@ impl AtlasDesktopState {
         self.page_index = 0;
     }
 
-    /// 构造并过滤全部待展示道具列表（支持自然语言效果意图、效果标签与灰机/民间别名检索）。
+    fn compute_item_filter_key(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.data_epoch.hash(&mut h);
+        self.search_query.hash(&mut h);
+        match self.quality_filter {
+            QualityFilter::All => 0u8.hash(&mut h),
+            QualityFilter::Exact(q) => {
+                1u8.hash(&mut h);
+                q.hash(&mut h);
+            }
+            QualityFilter::Unknown => 2u8.hash(&mut h),
+        }
+        self.state_filter.map(|s| format!("{s:?}")).hash(&mut h);
+        match self.collected_filter {
+            CollectedFilter::All => 0u8.hash(&mut h),
+            CollectedFilter::Collected => 1u8.hash(&mut h),
+            CollectedFilter::Uncollected => 2u8.hash(&mut h),
+        }
+        self.pool_filter.hash(&mut h);
+        self.effect_tag_filter.map(|t| format!("{t:?}")).hash(&mut h);
+        h.finish()
+    }
+
+    /// 构造并过滤全部待展示道具列表（O(1) 索引 + 记忆化缓存，重复渲染零开销）。
     pub fn filtered_items(&self) -> Vec<DisplayItem> {
+        let key = self.compute_item_filter_key();
+        if let Some((cached_key, cached_vec)) = self.filtered_items_cache.borrow().as_ref() {
+            if *cached_key == key {
+                return cached_vec.clone();
+            }
+        }
+
         let kw = normalize_search_aliases(&self.search_query);
         let kw_digits = kw.strip_prefix('c').unwrap_or(&kw);
         let parsed = parse_effect_query(&self.search_query);
@@ -968,7 +1450,10 @@ impl AtlasDesktopState {
                 .items
                 .iter()
                 .map(|a| {
-                    let meta = self.catalog.items.iter().find(|d| d.id == a.id);
+                    let meta = self
+                        .catalog_item_index
+                        .get(&a.id)
+                        .and_then(|&idx| self.catalog.items.get(idx));
                     DisplayItem::from_analyzed(
                         a,
                         meta.and_then(|d| d.huiji_page.clone()),
@@ -1066,13 +1551,17 @@ impl AtlasDesktopState {
             let qb = b.quality.map(|v| v as i8).unwrap_or(-1);
             qb.cmp(&qa).then_with(|| a.id.cmp(&b.id))
         });
+        *self.filtered_items_cache.borrow_mut() = Some((key, filtered.clone()));
         filtered
     }
 
     pub fn display_item_by_id(&self, id: u32) -> Option<DisplayItem> {
+        let meta = self
+            .catalog_item_index
+            .get(&id)
+            .and_then(|&idx| self.catalog.items.get(idx));
         if let Some(report) = &self.report {
             if let Some(a) = report.items.iter().find(|i| i.id == id) {
-                let meta = self.catalog.items.iter().find(|d| d.id == id);
                 return Some(DisplayItem::from_analyzed(
                     a,
                     meta.and_then(|d| d.huiji_page.clone()),
@@ -1080,11 +1569,7 @@ impl AtlasDesktopState {
                 ));
             }
         }
-        self.catalog
-            .items
-            .iter()
-            .find(|d| d.id == id)
-            .map(|d| DisplayItem::from_catalog_only(d, self.prefs.preferred_game_version))
+        meta.map(|d| DisplayItem::from_catalog_only(d, self.prefs.preferred_game_version))
     }
 
     pub fn clamp_page(&mut self, total: usize) -> (usize, usize) {
@@ -1180,6 +1665,10 @@ impl AtlasDesktopState {
         self.active_snapshot = Some(new_snap);
         self.report = Some(new_report);
         self.recompute_comparison();
+        self.bump_data_epoch();
+        if self.prefs.auto_sync_mod_data && self.mod_env.mod_installed {
+            self.sync_snapshot_to_hud_mod_silent();
+        }
         true
     }
 
@@ -1753,44 +2242,11 @@ fn collect_all_pools(catalog: &Catalog) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn build_icon_cache(item_ids: &[u32]) -> HashMap<u32, PathBuf> {
-    let mut map = HashMap::new();
-    for &id in item_ids {
-        if let Some(path) = resolve_item_icon_png(id) {
-            map.insert(id, path);
-        }
-    }
-    map
-}
-
-fn build_char_icon_cache() -> HashMap<u32, PathBuf> {
-    let mut map = HashMap::new();
-    for id in 0..=33u32 {
-        if let Some(path) = char_icon_path(id) {
-            map.insert(id, path);
-        }
-    }
-    map
-}
-
-fn build_boss_icon_cache() -> HashMap<MarkKind, PathBuf> {
-    let mut map = HashMap::new();
-    for mark in MarkKind::ALL_POST_IT {
-        if let Some(path) = boss_icon_path(mark) {
-            map.insert(mark, path);
-        }
-    }
-    map
-}
-
-fn build_trinket_icon_cache(catalog: &Catalog) -> HashMap<u32, PathBuf> {
-    let mut map = HashMap::new();
-    for u in &catalog.unlockables {
-        if u.category == UnlockableCategory::Trinket {
-            if let Some(path) = trinket_icon_path(u.numeric_id) {
-                map.insert(u.numeric_id, path);
-            }
-        }
-    }
-    map
+fn build_catalog_item_index(catalog: &Catalog) -> HashMap<u32, usize> {
+    catalog
+        .items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| (item.id, idx))
+        .collect()
 }

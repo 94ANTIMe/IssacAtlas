@@ -5,31 +5,26 @@ use std::time::Duration;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{prelude::*, *};
 use isaac_atlas_core::{
-    evaluate_update_check, parse_update_manifest_json, EffectTag, GoalRef, ItemState,
-    MarkCompletion, MarkKind, RouteStrategy, SaveSource, APP_VERSION,
-    DEFAULT_GITHUB_RELEASE_API_URL,
+    collect_mod_saved_runs, evaluate_update_check, extract_lua_run_records_from_log,
+    parse_update_manifest_json, EffectTag, GoalRef, ItemState, MarkCompletion, MarkKind,
+    RouteStrategy, SaveSource, APP_VERSION, DEFAULT_GITHUB_RELEASE_API_URL,
 };
 
 use crate::app_state::{
     AchViewMode, AchievementFilter, ActiveTab, AtlasDesktopState, CharacterFilter, CollectedFilter,
-    CompanionViewMode, DisplayItem, ItemsViewMode, PlannerViewMode, QualityFilter,
+    DisplayItem, ItemsViewMode, PlannerViewMode, QualityFilter,
 };
 use crate::game_lore::{boss_intro_zh, character_intro_zh};
 use crate::gamepad::{GamepadAction, GamepadService};
 use crate::motion;
-use crate::overlay::{
-    configure_overlay_window, dock_overlay_window, find_isaac_window, restore_focus_to_isaac,
-};
 use crate::platform::{
     is_isaac_process_running, launch_cold_update_apply, launch_cold_update_rollback, open_external,
     pick_dat_file_via_powershell, pick_file_with_filter_via_powershell, run_app_check_script,
     run_update_script, save_dat_file_via_powershell, save_png_file_via_powershell,
-    COMPANION_WINDOW_TITLE,
 };
 use crate::recap_card::{build_recap_card_payload, render_recap_card_png};
 use crate::style::{AppTheme, Palette};
 use crate::theme_art::{self, ThemeArtworkBundle};
-use crate::views::companion::CompanionWindowView;
 
 pub struct AtlasApp {
     pub(crate) state: AtlasDesktopState,
@@ -41,6 +36,7 @@ pub struct AtlasApp {
     pub(crate) editor_search_input: Entity<InputState>,
     pub(crate) unlockable_search_input: Entity<InputState>,
     pub(crate) goal_search_input: Entity<InputState>,
+    pub(crate) run_search_input: Entity<InputState>,
     content_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -55,6 +51,8 @@ impl AtlasApp {
         ));
         let theme_art = ThemeArtworkBundle::load();
         let gamepad = GamepadService::start();
+        gamepad.set_enabled(state.prefs.gamepad_enabled);
+        gamepad.set_window_focused(window.is_window_active());
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("搜索道具名 / 效果关键词（如：能复活的道具、加射速的被动、解锁后能进隐藏房）...")
@@ -74,6 +72,10 @@ impl AtlasApp {
         let goal_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("反查任意道具 / 掉落物 / 角色 / 挑战 / 成就（如：神性、堕化以撒、里游魂、金胶囊）...")
+        });
+        let run_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索种子 / 角色 / 道具 / 楼层或击杀 Boss...")
         });
         let sub_items = cx.subscribe_in(
             &search_input,
@@ -135,6 +137,17 @@ impl AtlasApp {
                 }
             },
         );
+        let sub_run = cx.subscribe_in(
+            &run_search_input,
+            window,
+            |this: &mut Self, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let text = state.read(cx).value().to_string();
+                    this.state.run_search_query = text;
+                    cx.notify();
+                }
+            },
+        );
         let app = Self {
             state,
             app_icon,
@@ -145,21 +158,44 @@ impl AtlasApp {
             editor_search_input,
             unlockable_search_input,
             goal_search_input,
+            run_search_input,
             content_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
-            _subscriptions: vec![sub_items, sub_ach, sub_editor, sub_unlockable, sub_goal],
+            _subscriptions: vec![
+                sub_items,
+                sub_ach,
+                sub_editor,
+                sub_unlockable,
+                sub_goal,
+                sub_run,
+            ],
         };
-        // 全量图标已随便携包内置，启动时零等待、无需自动运行联网/解包补图脚本。
 
-        // 1. 有线 DS5 / XInput 手柄与 Alt+I 全局热键轮询协程（~50Hz，极低开销）
+        // 1. 聚焦门控低开销手柄监听协程：仅当主窗口聚焦且确实有待处理按键或手柄插拔变化时才唤醒 UI（平时零锁竞争、零 notify）
         cx.spawn(async move |this, cx| {
+            let mut last_kind = None;
             loop {
+                let sleep_ms = if gamepad.is_window_focused() && gamepad.connected_kind().is_some()
+                {
+                    45
+                } else {
+                    250
+                };
                 cx.background_executor()
-                    .timer(Duration::from_millis(20))
+                    .timer(Duration::from_millis(sleep_ms))
                     .await;
+
                 let kind = gamepad.connected_kind();
-                let r1_ready = gamepad.is_r1_holding();
-                let actions = gamepad.drain_actions();
+                let has_events = gamepad.has_pending_events();
+                if kind == last_kind && !has_events {
+                    continue;
+                }
+                last_kind = kind;
+                let actions = if has_events {
+                    gamepad.drain_actions()
+                } else {
+                    Vec::new()
+                };
 
                 let ok = this
                     .update(cx, |view, cx| {
@@ -168,11 +204,7 @@ impl AtlasApp {
                             view.state.gamepad_kind = kind;
                             need_notify = true;
                         }
-                        if view.state.gamepad_r1_ready != r1_ready {
-                            view.state.gamepad_r1_ready = r1_ready;
-                            need_notify = true;
-                        }
-                        if view.state.prefs.gamepad_enabled {
+                        if view.state.prefs.gamepad_enabled && !actions.is_empty() {
                             for act in actions {
                                 view.handle_gamepad_action(act, cx);
                                 need_notify = true;
@@ -190,60 +222,110 @@ impl AtlasApp {
         })
         .detach();
 
-        // 2. 轻量后台监控：每秒轮询 log.txt 实时雷达与存档变化，每 2 秒追踪 isaac-ng.exe 窗口并自动贴附游戏内雷达覆层
+        // 2. 纯后台非阻塞监听协程（每 3 秒执行一次）：所有进程检测、Mod 战史导入与磁盘元数据检查均在后台线程完成，绝不阻塞 UI 线程
         cx.spawn(async move |this, cx| {
-            let mut tick: u64 = 0;
             loop {
-                if tick % 2 == 0 {
-                    let (running, win_info) = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let win = find_isaac_window();
-                            let run = win.is_some() || is_isaac_process_running();
-                            (run, win)
-                        })
-                        .await;
-                    let ok = this
-                        .update(cx, |view, cx| {
-                            let mut changed = false;
-                            if view.state.isaac_running != running {
-                                view.state.isaac_running = running;
-                                changed = true;
-                            }
-                            if view.state.last_game_window != win_info {
-                                view.state.last_game_window = win_info;
-                                changed = true;
-                            }
-                            // 检测到《以撒的结合》运行且开启自动贴附时，自动弹出穿透态游戏内实时雷达覆层
-                            if running
-                                && win_info.is_some()
-                                && view.state.prefs.overlay_auto_attach
-                                && !view.state.overlay_open
-                            {
-                                view.open_companion_window_mode(false, cx);
-                                changed = true;
-                            }
-                            if changed {
-                                cx.notify();
-                            }
-                        })
-                        .is_ok();
-                    if !ok {
-                        break;
-                    }
-                }
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                tick = tick.wrapping_add(1);
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+
+                // 先轻量取出只读快照参数（不持有任何锁、不做磁盘 I/O）
+                let params = this
+                    .update(cx, |view, _| {
+                        (
+                            view.state.mod_env.game_dir.clone(),
+                            view.state.radar_tracker.log_path.clone(),
+                            view.state.active_save_path.clone(),
+                            view.state.watched_mtime,
+                            view.state.watched_len,
+                            view.state.prefs.auto_watch_save,
+                            view.state.prefs.auto_hot_reload_catalog,
+                            view.state.watched_catalog_mtime,
+                        )
+                    })
+                    .ok();
+                let Some((
+                    game_dir_opt,
+                    log_path_opt,
+                    save_path_opt,
+                    watched_mtime,
+                    watched_len,
+                    auto_watch_save,
+                    auto_hot_reload,
+                    watched_cat_mtime,
+                )) = params
+                else {
+                    break;
+                };
+
+                // 全部耗时探测（Win32 Toolhelp32 进程检查 + 存档/资料库 mtime + 日志尾部读取）放到后台线程池
+                let (running, save_dirty, cat_dirty, log_tail_opt) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let run = is_isaac_process_running();
+                        let s_dirty = if auto_watch_save {
+                            save_path_opt.as_ref().is_some_and(|p| {
+                                std::fs::metadata(p).ok().is_some_and(|m| {
+                                    m.modified().ok() != watched_mtime
+                                        || Some(m.len()) != watched_len
+                                })
+                            })
+                        } else {
+                            false
+                        };
+                        let c_dirty = if auto_hot_reload {
+                            std::fs::metadata(crate::platform::synced_catalog_path())
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .is_some_and(|mt| Some(mt) != watched_cat_mtime)
+                        } else {
+                            false
+                        };
+                        let tail = log_path_opt.as_ref().and_then(|lp| {
+                            use std::io::{Read, Seek, SeekFrom};
+                            let mut f = std::fs::File::open(lp).ok()?;
+                            let len = f.metadata().ok()?.len();
+                            let start = len.saturating_sub(256 * 1024);
+                            let _ = f.seek(SeekFrom::Start(start));
+                            let mut buf = Vec::new();
+                            let _ = f.read_to_end(&mut buf);
+                            Some(String::from_utf8_lossy(&buf).into_owned())
+                        });
+                        (run, s_dirty, c_dirty, tail)
+                    })
+                    .await;
+
                 let ok = this
                     .update(cx, |view, cx| {
-                        let mut changed = view.state.poll_live_radar();
-                        if tick % 2 == 0 {
-                            if view.state.poll_watched_save_change() {
-                                changed = true;
+                        let mut changed = false;
+                        if view.state.isaac_running != running {
+                            view.state.isaac_running = running;
+                            changed = true;
+                        }
+                        if save_dirty && view.state.poll_watched_save_change() {
+                            changed = true;
+                        }
+                        if cat_dirty && view.state.poll_hot_catalog_change() {
+                            changed = true;
+                        }
+                        // 从 Mod save*.dat 与 log.txt 增量导入已结束的对局战史
+                        let mut incoming = Vec::new();
+                        if let Some(gd) = game_dir_opt.as_ref() {
+                            if save_dirty || !running {
+                                incoming.extend(collect_mod_saved_runs(
+                                    gd,
+                                    &view.state.catalog,
+                                    view.state.report.as_ref(),
+                                ));
                             }
-                            if view.state.poll_hot_catalog_change() {
-                                changed = true;
-                            }
+                        }
+                        if let Some(tail) = log_tail_opt.as_deref() {
+                            incoming.extend(extract_lua_run_records_from_log(
+                                tail,
+                                &view.state.catalog,
+                                view.state.report.as_ref(),
+                            ));
+                        }
+                        if view.state.apply_incoming_run_records(incoming) > 0 {
+                            changed = true;
                         }
                         if changed {
                             cx.notify();
@@ -363,190 +445,8 @@ impl AtlasApp {
         .detach();
     }
 
-    pub(crate) fn open_companion_window(&mut self, cx: &mut Context<Self>) {
-        self.open_companion_window_mode(true, cx);
-    }
-
-    /// 打开或切换游戏内实时雷达与手柄覆层窗口（`interactive=false` 时直接以穿透 HUD 贴附游戏右上角）。
-    pub(crate) fn open_companion_window_mode(&mut self, interactive: bool, cx: &mut Context<Self>) {
-        self.state.overlay_interactive = interactive;
-        if self.state.overlay_open {
-            let click_through = !interactive && self.state.prefs.overlay_click_through;
-            configure_overlay_window(
-                COMPANION_WINDOW_TITLE,
-                click_through,
-                if interactive { 98 } else { 88 },
-                self.state.companion_topmost,
-            );
-            if let Some(g) = self.state.last_game_window {
-                let ov_w = if interactive { 460 } else { 370 };
-                let ov_h = if interactive { 430 } else { 290 };
-                dock_overlay_window(
-                    COMPANION_WINDOW_TITLE,
-                    (g.x + g.width - ov_w - 16).max(g.x + 8),
-                    g.y + 16,
-                    ov_w,
-                    ov_h,
-                    interactive,
-                );
-            }
-            if !interactive {
-                restore_focus_to_isaac(self.state.last_game_window.map(|g| g.hwnd));
-            }
-            cx.notify();
-            return;
-        }
-
-        self.state.overlay_open = true;
-        let parent_weak = cx.entity().downgrade();
-        let initial = if interactive {
-            size(px(460.), px(430.))
-        } else {
-            size(px(370.), px(290.))
-        };
-        let bounds = if let Some(g) = self.state.last_game_window {
-            let ox = (g.x + g.width - f32::from(initial.width) as i32 - 16).max(g.x + 8);
-            let oy = g.y + 16;
-            Bounds::new(point(px(ox as f32), px(oy as f32)), initial)
-        } else if let Some(display) = cx.primary_display() {
-            let screen = display.bounds().size;
-            let origin = point(
-                (screen.width - initial.width - px(28.)).max(px(24.)),
-                px(36.),
-            );
-            Bounds::new(origin, initial)
-        } else {
-            Bounds::centered(None, initial, cx)
-        };
-        let options = WindowOptions {
-            titlebar: Some(TitlebarOptions {
-                title: Some(COMPANION_WINDOW_TITLE.into()),
-                ..Default::default()
-            }),
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(350.), px(240.))),
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            let view = cx.new(|cx| CompanionWindowView::new(parent_weak.clone(), cx));
-            if interactive {
-                window.activate_window();
-            }
-            view
-        })
-        .detach_and_log_err(cx);
-    }
-
-    /// 处理有线 DS5 / XInput 手柄与 Alt+I 全局呼出指令。
-    fn handle_gamepad_action(&mut self, action: GamepadAction, cx: &mut Context<Self>) {
-        match action {
-            GamepadAction::ToggleOverlay => {
-                if !self.state.overlay_open {
-                    self.open_companion_window_mode(true, cx);
-                } else {
-                    let next = !self.state.overlay_interactive;
-                    self.open_companion_window_mode(next, cx);
-                }
-                return;
-            }
-            _ => {}
-        }
-
-        // 游戏内交互覆层激活时，所有方向键/L1/R1/✕/○ 定向操控覆层
-        if self.state.overlay_open && self.state.overlay_interactive {
-            match action {
-                GamepadAction::PrevTab => {
-                    self.state.companion_mode = match self.state.companion_mode {
-                        CompanionViewMode::LiveRadar => CompanionViewMode::Routes,
-                        CompanionViewMode::PinnedGaps => CompanionViewMode::LiveRadar,
-                        CompanionViewMode::Routes => CompanionViewMode::PinnedGaps,
-                    };
-                }
-                GamepadAction::NextTab => {
-                    self.state.companion_mode = match self.state.companion_mode {
-                        CompanionViewMode::LiveRadar => CompanionViewMode::PinnedGaps,
-                        CompanionViewMode::PinnedGaps => CompanionViewMode::Routes,
-                        CompanionViewMode::Routes => CompanionViewMode::LiveRadar,
-                    };
-                }
-                GamepadAction::Left | GamepadAction::Up => match self.state.companion_mode {
-                    CompanionViewMode::PinnedGaps => {
-                        self.state.companion_pinned_index =
-                            self.state.companion_pinned_index.saturating_sub(1);
-                    }
-                    CompanionViewMode::Routes => {
-                        self.state.companion_rec_index =
-                            self.state.companion_rec_index.saturating_sub(1);
-                    }
-                    CompanionViewMode::LiveRadar => {
-                        self.state.overlay_focus_idx =
-                            self.state.overlay_focus_idx.saturating_sub(1);
-                    }
-                },
-                GamepadAction::Right | GamepadAction::Down => match self.state.companion_mode {
-                    CompanionViewMode::PinnedGaps => {
-                        self.state.companion_pinned_index =
-                            self.state.companion_pinned_index.wrapping_add(1);
-                    }
-                    CompanionViewMode::Routes => {
-                        self.state.companion_rec_index =
-                            self.state.companion_rec_index.wrapping_add(1);
-                    }
-                    CompanionViewMode::LiveRadar => {
-                        self.state.overlay_focus_idx =
-                            self.state.overlay_focus_idx.wrapping_add(1);
-                    }
-                },
-                GamepadAction::ActionX => {
-                    if self.state.companion_mode == CompanionViewMode::PinnedGaps {
-                        let len = self.state.prefs.pinned_goals.len();
-                        if len > 0 {
-                            let idx = self.state.companion_pinned_index % len;
-                            if let Some(g) = self.state.prefs.pinned_goals.get(idx).cloned() {
-                                self.state.unpin_goal(&g);
-                            }
-                        }
-                    } else {
-                        self.state.companion_mode = CompanionViewMode::PinnedGaps;
-                    }
-                }
-                GamepadAction::ActionY => {
-                    let next_theme = match self.state.theme {
-                        AppTheme::Parchment => AppTheme::AngelRoom,
-                        AppTheme::AngelRoom => AppTheme::DevilRoom,
-                        AppTheme::DevilRoom => AppTheme::Parchment,
-                    };
-                    self.state.set_theme(next_theme);
-                }
-                GamepadAction::Back => {
-                    // 按 ○ / B 退出覆层交互态并把焦点无缝归还给《以撒的结合》
-                    self.open_companion_window_mode(false, cx);
-                }
-                GamepadAction::Confirm | GamepadAction::ScrollUp | GamepadAction::ScrollDown => {
-                    if self.state.companion_mode == CompanionViewMode::Routes {
-                        let idx = RouteStrategy::ALL
-                            .iter()
-                            .position(|s| *s == self.state.prefs.preferred_strategy)
-                            .unwrap_or(0);
-                        let next_st = RouteStrategy::ALL[(idx + 1) % RouteStrategy::ALL.len()];
-                        self.state.set_strategy(next_st);
-                        self.state.companion_rec_index = 0;
-                    }
-                }
-                GamepadAction::ToggleOverlay => {}
-            }
-            return;
-        }
-
-        // 当游戏未在前台抢占时，主窗口也支持 DS5 / XInput 手柄导航
-        if self
-            .state
-            .last_game_window
-            .is_some_and(|g| g.is_foreground)
-        {
-            return;
-        }
-
+    /// 处理桌面主窗口聚焦时的有线 DS5 / XInput 手柄导航指令。
+    fn handle_gamepad_action(&mut self, action: GamepadAction, _cx: &mut Context<Self>) {
         match action {
             GamepadAction::PrevTab => {
                 let idx = ActiveTab::ALL
@@ -1485,20 +1385,29 @@ impl AtlasApp {
                         el.child(pill("正在自动补图...", p.info, p.info_soft))
                     })
                     .when_some(self.state.gamepad_kind, |el, gk| {
-                        el.child(pill(gk.label_zh(), p.success, p.success_soft))
+                        el.child(motion::vektor_status_pill(
+                            gk.label_zh(),
+                            p.success,
+                            p.success_soft,
+                            p.success,
+                        ))
                     })
                     .child(self.topbar_action_btn(
-                        "top-companion",
-                        if self.state.overlay_open {
-                            "实时雷达（运行中）"
+                        "top-hud-mod",
+                        if self.state.mod_env.mod_installed {
+                            "原生 HUD 已就绪"
                         } else {
-                            "游戏内实时雷达"
+                            "安装原生 HUD"
                         },
                         false,
                         false,
                         p,
                         cx,
-                        |this, cx| this.open_companion_window(cx),
+                        |this, cx| {
+                            this.state.active_tab = ActiveTab::Settings;
+                            this.state.bump_motion();
+                            cx.notify();
+                        },
                     ))
                     .child(self.topbar_action_btn(
                         "top-update-catalog",
@@ -1515,7 +1424,7 @@ impl AtlasApp {
                     ))
                     .child(self.topbar_action_btn(
                         "top-import",
-                        "导入存档分析",
+                        "导入存档",
                         false,
                         true,
                         p,
@@ -1614,7 +1523,8 @@ impl AtlasApp {
 
         let active_strategy = self.state.prefs.preferred_strategy;
         let top_recs = report
-            .map(|r| r.recommendations[&active_strategy].iter().take(4).cloned().collect::<Vec<_>>())
+            .and_then(|r| r.recommendations.get(&active_strategy))
+            .map(|list| list.iter().take(4).cloned().collect::<Vec<_>>())
             .unwrap_or_default();
         let spotlight_rec = top_recs.first().cloned();
 
@@ -2449,7 +2359,7 @@ impl AtlasApp {
         let room_banner = div()
             .relative()
             .w_full()
-            .h(px(164.))
+            .min_h(px(156.))
             .rounded(px(16.))
             .overflow_hidden()
             .border_1()
@@ -3582,7 +3492,7 @@ impl AtlasApp {
             .id("detail-panel")
             .w(px(720.))
             .max_w_full()
-            .max_h(px(660.))
+            .max_h(px(540.))
             .rounded(px(18.))
             .bg(p.card)
             .border_1()
@@ -4218,6 +4128,179 @@ impl AtlasApp {
                             .child(legend_dot("未达成", p.text_muted, p)),
                     ),
             )
+            // 选中角色置顶详情卡（点击下方任意角色立即在顶部刷新，不再沉底 2000px）
+            .when_some(selected_row, |el, (cid, name_zh, name_en, tainted, _u, aid, method, marks, hc)| {
+                let big_avatar: AnyElement = if let Some(path) =
+                    self.state.char_icon_path_for(cid).cloned()
+                {
+                    div()
+                        .w(px(52.))
+                        .h(px(52.))
+                        .flex_shrink_0()
+                        .rounded(px(12.))
+                        .bg(p.card_alt)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(img(path).w(px(44.)).h(px(44.)).object_fit(ObjectFit::Contain))
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(52.))
+                        .h(px(52.))
+                        .flex_shrink_0()
+                        .rounded(px(12.))
+                        .bg(if tainted { p.accent_soft } else { p.info_soft })
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if tainted { p.accent } else { p.info })
+                        .child(short_name_glyph(&name_zh))
+                        .into_any_element()
+                };
+
+                let detail_card = div()
+                    .w_full()
+                    .p(px(18.))
+                    .rounded(px(16.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow(p.card_shadows())
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(14.))
+                            .child(big_avatar)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .text_base()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(p.text)
+                                                            .child(format!("{name_zh} ({name_en}) · 角色 #{cid}")),
+                                                    )
+                                                    .child(if tainted {
+                                                        motion::vektor_status_pill("堕化角色", p.accent, p.accent_soft, p.accent)
+                                                    } else {
+                                                        motion::vektor_status_pill("表角色", p.info, p.info_soft, p.info)
+                                                    }),
+                                            )
+                                            .child(motion::vektor_status_pill(
+                                                format!("HARD {hc}/12"),
+                                                if hc == 12 { p.success } else { p.accent },
+                                                if hc == 12 { p.success_soft } else { p.accent_soft },
+                                                if hc == 12 { p.success } else { p.accent },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .line_height(relative(1.5))
+                                            .child(character_intro_zh(cid)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(format!(
+                                                "解锁方式：{method}{}",
+                                                aid.map(|id| format!("（成就编号 {id}）")).unwrap_or_default()
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .children(marks.chunks(6).map(|chunk| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.))
+                                    .children(chunk.iter().map(|&(mk, status)| {
+                                        let (fg, bg) = p.mark_colors(status);
+                                        let st_lbl = match status {
+                                            MarkCompletion::Hard => "困难",
+                                            MarkCompletion::Normal => "普通",
+                                            MarkCompletion::NotBeaten => "未完成",
+                                        };
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(8.))
+                                            .py(px(5.))
+                                            .rounded(px(8.))
+                                            .bg(bg)
+                                            .border_1()
+                                            .border_color(if status == MarkCompletion::NotBeaten {
+                                                p.border
+                                            } else {
+                                                fg
+                                            })
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(4.))
+                                            .text_xs()
+                                            .font_weight(if status == MarkCompletion::Hard {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(fg)
+                                            .child(mark_short_zh(mk))
+                                            .child(div().text_size(px(10.)).child(st_lbl))
+                                    }))
+                            })),
+                    );
+
+                el.child(motion::with_bento_entrance(
+                    SharedString::from(format!("char-detail-{cid}")),
+                    self.state.motion_epoch,
+                    0,
+                    p.comet_accent,
+                    16.0,
+                    true,
+                    detail_card,
+                ))
+            })
             // 角色矩阵卡片列表（含 36×36 真实头像）
             .child(
                 div()
@@ -4376,178 +4459,6 @@ impl AtlasApp {
                             )
                     })),
             )
-            // 选中角色详情卡（BentoLightUp 彗星流光 + 52×52 头像 + 简介 + 完整 12 标记）
-            .when_some(selected_row, |el, (cid, name_zh, name_en, tainted, _u, aid, method, marks, hc)| {
-                let big_avatar: AnyElement = if let Some(path) =
-                    self.state.char_icon_path_for(cid).cloned()
-                {
-                    div()
-                        .w(px(52.))
-                        .h(px(52.))
-                        .flex_shrink_0()
-                        .rounded(px(12.))
-                        .bg(p.card_alt)
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(img(path).w(px(44.)).h(px(44.)).object_fit(ObjectFit::Contain))
-                        .into_any_element()
-                } else {
-                    div()
-                        .w(px(52.))
-                        .h(px(52.))
-                        .flex_shrink_0()
-                        .rounded(px(12.))
-                        .bg(if tainted { p.accent_soft } else { p.info_soft })
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(if tainted { p.accent } else { p.info })
-                        .child(short_name_glyph(&name_zh))
-                        .into_any_element()
-                };
-
-                let detail_card = div()
-                    .w_full()
-                    .p(px(20.))
-                    .rounded(px(16.))
-                    .bg(p.card)
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .shadow(p.card_shadows())
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(14.))
-                            .child(big_avatar)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap(px(8.))
-                                                    .child(
-                                                        div()
-                                                            .text_base()
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(p.text)
-                                                            .child(format!("{name_zh} ({name_en}) · 角色 #{cid}")),
-                                                    )
-                                                    .child(if tainted {
-                                                        pill("堕化角色", p.accent, p.accent_soft)
-                                                    } else {
-                                                        pill("表角色", p.info, p.info_soft)
-                                                    }),
-                                            )
-                                            .child(pill(&format!("困难 {hc}/12"), p.accent, p.accent_soft)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_secondary)
-                                            .line_height(relative(1.5))
-                                            .child(character_intro_zh(cid)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_muted)
-                                            .child(format!(
-                                                "解锁方式：{method}{}",
-                                                aid.map(|id| format!("（成就编号 {id}）")).unwrap_or_default()
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text_muted)
-                                    .child("12 项通关标记明细"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(6.))
-                                    .children(marks.into_iter().map(|(mk, status)| {
-                                        let (fg, bg) = p.mark_colors(status);
-                                        let st_lbl = match status {
-                                            MarkCompletion::Hard => "困难",
-                                            MarkCompletion::Normal => "普通",
-                                            MarkCompletion::NotBeaten => "未完成",
-                                        };
-                                        div()
-                                            .px(px(9.))
-                                            .py(px(5.))
-                                            .rounded(px(8.))
-                                            .bg(bg)
-                                            .border_1()
-                                            .border_color(if status == MarkCompletion::NotBeaten {
-                                                p.border
-                                            } else {
-                                                fg
-                                            })
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .text_xs()
-                                            .font_weight(if status == MarkCompletion::Hard {
-                                                FontWeight::BOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(fg)
-                                            .child(format!("{} · {st_lbl}", mark_short_zh(mk)))
-                                    })),
-                            ),
-                    );
-
-                el.child(motion::with_bento_entrance(
-                    SharedString::from(format!("char-detail-{cid}")),
-                    self.state.motion_epoch,
-                    0,
-                    p.comet_accent,
-                    16.0,
-                    true,
-                    detail_card,
-                ))
-            })
     }
 
     fn char_filter_chip(
@@ -4784,90 +4695,112 @@ impl AtlasApp {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
-                        .children(page_rows.into_iter().map(|(ach, unlocked)| {
+                        .gap(px(8.))
+                        .children(page_rows.chunks(2).map(|pair| {
+                            let is_single = pair.len() == 1;
                             div()
-                                .min_w_0()
-                                .px(px(14.))
-                                .py(px(11.))
-                                .rounded(px(14.))
-                                .bg(p.card)
-                                .border_1()
-                                .border_color(p.border)
-                                .shadow(p.card_shadows())
                                 .flex()
                                 .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.))
-                                .child(
+                                .items_stretch()
+                                .gap(px(8.))
+                                .children(pair.iter().map(|(ach, unlocked)| {
                                     div()
                                         .flex_1()
                                         .min_w_0()
+                                        .relative()
+                                        .px(px(14.))
+                                        .py(px(11.))
+                                        .rounded(px(12.))
+                                        .bg(p.card)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .shadow(p.card_shadows())
                                         .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(10.))
-                                        .child(pill(&format!("#{}", ach.id), p.text_secondary, p.card_alt))
+                                        .flex_col()
+                                        .justify_between()
+                                        .gap(px(8.))
                                         .child(
                                             div()
-                                                .flex_1()
                                                 .flex()
-                                                .flex_col()
-                                                .min_w_0()
-                                                .gap(px(2.))
+                                                .flex_row()
+                                                .items_start()
+                                                .justify_between()
+                                                .gap(px(8.))
                                                 .child(
                                                     div()
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .flex()
                                                         .flex_row()
                                                         .flex_wrap()
                                                         .items_center()
                                                         .gap(px(6.))
+                                                        .child(motion::vektor_status_pill(
+                                                            format!("#{}", ach.id),
+                                                            p.text_secondary,
+                                                            p.card_alt,
+                                                            p.border,
+                                                        ))
                                                         .child(
                                                             div()
                                                                 .text_sm()
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(p.text)
-                                                                .child(ach.name_zh),
-                                                        )
-                                                        .when_some(ach.name_en, |el, en| {
-                                                            el.child(
-                                                                div()
-                                                                    .min_w_0()
-                                                                    .text_xs()
-                                                                    .text_color(p.text_muted)
-                                                                    .child(en),
-                                                            )
-                                                        }),
+                                                                .child(ach.name_zh.clone()),
+                                                        ),
                                                 )
+                                                .child(match unlocked {
+                                                    Some(true) => motion::vektor_status_pill(
+                                                        "UNLOCKED",
+                                                        p.success,
+                                                        p.success_soft,
+                                                        p.success,
+                                                    ),
+                                                    Some(false) => motion::vektor_status_pill(
+                                                        "LOCKED",
+                                                        p.danger,
+                                                        p.danger_soft,
+                                                        p.danger,
+                                                    ),
+                                                    None => motion::vektor_status_pill(
+                                                        "NO SAVE",
+                                                        p.text_muted,
+                                                        p.neutral_soft,
+                                                        p.border,
+                                                    ),
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.))
                                                 .child(
                                                     div()
+                                                        .flex_1()
                                                         .min_w_0()
                                                         .text_xs()
                                                         .text_color(p.text_secondary)
-                                                        .child(ach.unlock_method_zh),
+                                                        .child(ach.unlock_method_zh.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .when(ach.is_hard_only, |d| {
+                                                            d.child(pill("仅困难", p.danger, p.danger_soft))
+                                                        })
+                                                        .child(pill(&ach.reward_kind, p.info, p.info_soft)),
                                                 ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .when(ach.is_hard_only, |el| {
-                                            el.child(pill("仅困难", p.danger, p.danger_soft))
-                                        })
-                                        .child(pill(&ach.reward_kind, p.info, p.info_soft))
-                                        .child(match unlocked {
-                                            Some(true) => pill("已解锁", p.success, p.success_soft),
-                                            Some(false) => pill("未解锁", p.danger, p.danger_soft),
-                                            None => pill("未加载存档", p.text_muted, p.neutral_soft),
-                                        }),
-                                )
+                                        )
+                                }))
+                                .when(is_single, |row| row.child(div().flex_1().min_w_0()))
                         })),
                 )
             })
@@ -5030,7 +4963,8 @@ impl AtlasApp {
             .state
             .report
             .as_ref()
-            .map(|r| r.recommendations[&active].clone())
+            .and_then(|r| r.recommendations.get(&active))
+            .cloned()
             .unwrap_or_default();
 
         let desc = match active {
@@ -5046,7 +4980,7 @@ impl AtlasApp {
             .flex_col()
             .gap(px(14.))
             .child(planner_mode_bar)
-            // 5 策略切换栏
+            // 5 策略均匀一字排开（消除 4+1 孤立换行）
             .child(
                 div()
                     .flex()
@@ -5058,9 +4992,9 @@ impl AtlasApp {
                         div()
                             .id(SharedString::from(format!("strat-{st:?}")))
                             .flex_1()
-                            .min_w(px(136.))
+                            .min_w(px(116.))
                             .cursor_pointer()
-                            .p(px(13.))
+                            .p(px(12.))
                             .rounded(px(14.))
                             .bg(if is_act { p.card_selected } else { p.card })
                             .border_1()
@@ -5087,13 +5021,16 @@ impl AtlasApp {
                                     .text_xs()
                                     .text_color(p.text_muted)
                                     .child(match &self.state.report {
-                                        Some(r) => format!("{} 条建议", r.recommendations[&st].len()),
+                                        Some(r) => format!(
+                                            "{} 条建议",
+                                            r.recommendations.get(&st).map(|v| v.len()).unwrap_or(0)
+                                        ),
                                         None => "需加载存档".into(),
                                     }),
                             )
                     })),
             )
-            // 策略规则说明 + 迷你伴侣一键启动
+            // 策略规则说明 + 游戏内原生 HUD 同步直达
             .child(
                 div()
                     .p(px(12.))
@@ -5117,7 +5054,7 @@ impl AtlasApp {
                     )
                     .child(
                         div()
-                            .id("plan-open-companion")
+                            .id("plan-sync-hud-mod")
                             .cursor_pointer()
                             .px(px(12.))
                             .py(px(6.))
@@ -5128,9 +5065,19 @@ impl AtlasApp {
                             .text_color(p.on_accent)
                             .hover(|s| s.bg(p.accent_hover))
                             .on_click(cx.listener(|this, _, _w, cx| {
-                                this.open_companion_window(cx);
+                                if this.state.mod_env.mod_installed {
+                                    this.state.sync_snapshot_to_hud_mod_action();
+                                } else {
+                                    this.state.active_tab = ActiveTab::Settings;
+                                    this.state.bump_motion();
+                                }
+                                cx.notify();
                             }))
-                            .child("开启迷你置顶伴侣窗"),
+                            .child(if self.state.mod_env.mod_installed {
+                                "同步缺口至游戏内原生 HUD"
+                            } else {
+                                "安装游戏内原生 HUD 模组"
+                            }),
                     ),
             )
             .when(self.state.report.is_none(), |el| {
@@ -5451,6 +5398,7 @@ impl AtlasApp {
                             )
                             // 底部：即将获得的奖励道具 / 解锁角色（有真实图标则展示，无图则不留文字占位框）
                             .when(!target_rows.is_empty(), |el| {
+                                let total_targets: usize = target_rows.iter().map(|r| r.len()).sum();
                                 let all_char_unlock = target_rows
                                     .iter()
                                     .flatten()
@@ -5685,7 +5633,8 @@ impl AtlasApp {
                                                             }
                                                         },
                                                     ))
-                                                    .when(single, |el| el.child(div().flex_1().min_w_0()))
+                                                    // 仅在多目标最后一行为单卡时补齐半宽；单目标推荐直接全宽撑满，不留 50% 空白
+                                                    .when(single && total_targets > 1, |el| el.child(div().flex_1().min_w_0()))
                                             },
                                         )),
                                 )
@@ -5715,208 +5664,324 @@ impl AtlasApp {
 
     fn render_settings(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let current_theme = self.state.theme;
-        let auto_attach = self.state.prefs.overlay_auto_attach;
-        let click_through = self.state.prefs.overlay_click_through;
+        let mod_env = &self.state.mod_env;
         let pad_enabled = self.state.prefs.gamepad_enabled;
-        let exclusive_fs = self
-            .state
-            .exclusive_fullscreen_opt
-            .as_ref()
-            .map(|(_, ex)| *ex)
-            .unwrap_or(false);
+        let auto_sync_mod = self.state.prefs.auto_sync_mod_data;
+        let rec_short = self.state.prefs.record_short_resets;
+        let mod_feedback = self.state.mod_action_feedback.clone();
 
-        div()
+        let hud_mod_card = div()
+            .p(px(18.))
+            .rounded(px(14.))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.border)
+            .shadow(p.card_shadows())
             .flex()
             .flex_col()
-            .gap(px(14.))
-            // 游戏内实时雷达覆层 & 有线 DS5 / XInput 手柄设置卡
+            .gap(px(12.))
             .child(
                 div()
-                    .p(px(18.))
-                    .rounded(px(14.))
-                    .bg(p.card)
-                    .border_1()
-                    .border_color(p.border)
-                    .shadow(p.card_shadows())
                     .flex()
-                    .flex_col()
-                    .gap(px(10.))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .flex_wrap()
                             .items_center()
-                            .justify_between()
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(p.text)
-                                            .child("游戏内实时雷达覆层 & 有线 DS5 / 手柄操控"),
-                                    )
-                                    .child(pill(
-                                        self.state
-                                            .gamepad_kind
-                                            .map(|k| k.label_zh())
-                                            .unwrap_or("未检测到手柄"),
-                                        if self.state.gamepad_kind.is_some() {
-                                            p.success
-                                        } else {
-                                            p.text_muted
-                                        },
-                                        if self.state.gamepad_kind.is_some() {
-                                            p.success_soft
-                                        } else {
-                                            p.neutral_soft
-                                        },
-                                    )),
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child("游戏内原生 HUD 模组与对局战史采集中心"),
                             )
+                            .child(motion::vektor_status_pill(
+                                if mod_env.mod_installed {
+                                    format!(
+                                        "MOD v{}",
+                                        mod_env
+                                            .mod_installed_version
+                                            .as_deref()
+                                            .unwrap_or("0.4.0")
+                                    )
+                                } else {
+                                    "MOD 未安装".into()
+                                },
+                                if mod_env.mod_installed { p.success } else { p.warning },
+                                if mod_env.mod_installed {
+                                    p.success_soft
+                                } else {
+                                    p.warning_soft
+                                },
+                                if mod_env.mod_installed { p.success } else { p.warning },
+                            ))
+                            .child(motion::vektor_status_pill(
+                                if mod_env.mcm_installed {
+                                    "MCM 2494192799 已就绪"
+                                } else {
+                                    "未检测到 MCM 2494192799"
+                                },
+                                if mod_env.mcm_installed { p.info } else { p.danger },
+                                if mod_env.mcm_installed { p.info_soft } else { p.danger_soft },
+                                if mod_env.mcm_installed { p.info } else { p.danger },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
                             .child(self.topbar_action_btn(
-                                "set-open-radar",
-                                "立即打开实时雷达覆层",
+                                "set-install-hud-mod",
+                                if mod_env.mod_installed {
+                                    "更新原生 HUD 模组"
+                                } else {
+                                    "一键安装原生 HUD 模组"
+                                },
                                 false,
                                 true,
                                 p,
                                 cx,
-                                |this, cx| this.open_companion_window(cx),
+                                |this, cx| {
+                                    this.state.install_or_update_hud_mod_action();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.topbar_action_btn(
+                                "set-sync-hud-mod",
+                                "同步存档缺口",
+                                !mod_env.mod_installed,
+                                false,
+                                p,
+                                cx,
+                                |this, cx| {
+                                    this.state.sync_snapshot_to_hud_mod_action();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.topbar_action_btn(
+                                "set-import-mod-runs",
+                                "立即导入战史",
+                                false,
+                                false,
+                                p,
+                                cx,
+                                |this, cx| {
+                                    let n = this.state.import_mod_runs_now();
+                                    if n == 0 {
+                                        this.state.mod_action_feedback = Some((
+                                            true,
+                                            format!(
+                                                "扫描完成：当前战史库共 {} 局，暂无新增待导入对局。",
+                                                this.state.run_history.len()
+                                            ),
+                                        ));
+                                    } else {
+                                        this.state.mod_action_feedback = Some((
+                                            true,
+                                            format!("成功导入 {n} 局完整战史，请前往「06 对局战史」查看总结表。"),
+                                        ));
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .when(mod_env.mod_installed, |el| {
+                                el.child(self.topbar_action_btn(
+                                    "set-uninstall-hud-mod",
+                                    "卸载模组",
+                                    false,
+                                    false,
+                                    p,
+                                    cx,
+                                    |this, cx| {
+                                        this.state.uninstall_hud_mod_action();
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .line_height(relative(1.5))
+                    .child("由官方 Lua 模组（isaac_atlas_hud，已随便携包内置）在游戏画面内原生绘制缺失红标、车轮战/死寂倒计时、置顶目标与图鉴首亮飘字，并在每局结束时完整采集全部数值、道具、楼层与 Boss 战史；所有开关与坐标均通过 Steam 前置模组 Mod Config Menu Pure 中文版（ID: 2494192799）在游戏内按 L 键实时调节。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("set-auto-sync-mod")
+                            .cursor_pointer()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(999.))
+                            .bg(if auto_sync_mod { p.success_soft } else { p.card_alt })
+                            .border_1()
+                            .border_color(if auto_sync_mod { p.success } else { p.border })
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if auto_sync_mod { p.success } else { p.text_secondary })
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.state.toggle_auto_sync_mod();
+                                cx.notify();
+                            }))
+                            .child(if auto_sync_mod {
+                                "✓ 存档变动/置顶目标自动同步至原生 HUD"
+                            } else {
+                                "○ 手动同步存档缺口至原生 HUD"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("set-rec-short-resets")
+                            .cursor_pointer()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(999.))
+                            .bg(if rec_short { p.info_soft } else { p.card_alt })
+                            .border_1()
+                            .border_color(if rec_short { p.info } else { p.border })
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if rec_short { p.info } else { p.text_secondary })
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.state.toggle_record_short_resets();
+                                cx.notify();
+                            }))
+                            .child(if rec_short {
+                                "✓ 战史包含 <2 分钟快速 R 重开"
+                            } else {
+                                "✓ 默认过滤 <2 分钟快速 R 重开"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("set-desktop-gamepad")
+                            .cursor_pointer()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(999.))
+                            .bg(if pad_enabled { p.success_soft } else { p.card_alt })
+                            .border_1()
+                            .border_color(if pad_enabled { p.success } else { p.border })
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if pad_enabled { p.success } else { p.text_secondary })
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.state.toggle_gamepad_enabled();
+                                this.gamepad.set_enabled(this.state.prefs.gamepad_enabled);
+                                cx.notify();
+                            }))
+                            .child(if pad_enabled {
+                                format!(
+                                    "✓ 主窗口手柄浏览已开启（{}）",
+                                    self.state
+                                        .gamepad_kind
+                                        .map(|k| k.label_zh())
+                                        .unwrap_or("聚焦时按需检测")
+                                )
+                            } else {
+                                "○ 主窗口手柄浏览已关闭".into()
+                            }),
+                    )
+                    .when(!mod_env.mcm_installed, |el| {
+                        el.child(
+                            div()
+                                .id("set-open-mcm-workshop")
+                                .cursor_pointer()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(999.))
+                                .bg(p.warning_soft)
+                                .border_1()
+                                .border_color(p.warning)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.warning)
+                                .on_click(cx.listener(|_, _, _w, _| {
+                                    let _ = open_external(
+                                        "https://steamcommunity.com/sharedfiles/filedetails/?id=2494192799",
+                                    );
+                                }))
+                                .child("打开 MCM 中文版创意工坊 (2494192799) ↗"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(10.))
+                    .bg(p.card_alt)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(format!(
+                                "环境状态：{} · options.ini EnableMods={}",
+                                mod_env.last_sync_summary,
+                                mod_env
+                                    .mods_enabled_in_options
+                                    .map(|b| if b { "1 (已启用)" } else { "0 (未启用)" })
+                                    .unwrap_or("未知")
                             )),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(p.text_secondary)
-                            .child("原生支持有线 DualSense (PS5 / DS5 USB HID) 与 XInput 手柄（零注入、不影响联机与成就）：在游戏内【先长按 R1 (≥0.2秒) 再按 L1】或按键盘【Alt + I】即可呼出/收起交互覆层，呼出时游戏自动暂停，按 ○ / B 焦点自动归还游戏。"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .id("set-ov-auto-attach")
-                                    .cursor_pointer()
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .rounded(px(999.))
-                                    .bg(if auto_attach { p.success_soft } else { p.card_alt })
-                                    .border_1()
-                                    .border_color(if auto_attach { p.success } else { p.border })
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if auto_attach { p.success } else { p.text_secondary })
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.state.toggle_overlay_auto_attach();
-                                        cx.notify();
-                                    }))
-                                    .child(if auto_attach {
-                                        "✓ 检测到游戏时自动贴附实时雷达"
-                                    } else {
-                                        "○ 手动开启实时雷达"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("set-ov-click-through")
-                                    .cursor_pointer()
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .rounded(px(999.))
-                                    .bg(if click_through { p.success_soft } else { p.card_alt })
-                                    .border_1()
-                                    .border_color(if click_through { p.success } else { p.border })
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if click_through { p.success } else { p.text_secondary })
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.state.toggle_overlay_click_through();
-                                        cx.notify();
-                                    }))
-                                    .child(if click_through {
-                                        "✓ 雷达 HUD 态鼠标穿透（不挡走位）"
-                                    } else {
-                                        "○ 雷达态允许鼠标直接点击"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("set-ov-gamepad")
-                                    .cursor_pointer()
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .rounded(px(999.))
-                                    .bg(if pad_enabled { p.success_soft } else { p.card_alt })
-                                    .border_1()
-                                    .border_color(if pad_enabled { p.success } else { p.border })
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if pad_enabled { p.success } else { p.text_secondary })
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.state.toggle_gamepad_enabled();
-                                        cx.notify();
-                                    }))
-                                    .child(if pad_enabled {
-                                        "✓ 已启用有线 DS5 / XInput 手柄操控"
-                                    } else {
-                                        "○ 已暂停手柄操控"
-                                    }),
-                            ),
-                    )
-                    .child(if exclusive_fs {
-                        div()
-                            .p(px(10.))
-                            .rounded(px(10.))
-                            .bg(p.danger_soft)
-                            .border_1()
-                            .border_color(p.danger)
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.danger)
-                                    .child("检测到 options.ini 开启了独占全屏（UseExclusiveFullscreen=1），游戏内覆层可能无法叠加。"),
-                            )
-                            .child(
-                                div()
-                                    .id("set-fix-exclusive-fs")
-                                    .cursor_pointer()
-                                    .px(px(11.))
-                                    .py(px(5.))
-                                    .rounded(px(999.))
-                                    .bg(p.danger)
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.on_accent)
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.state.fix_exclusive_fullscreen();
-                                        cx.notify();
-                                    }))
-                                    .child("一键改为无边框全屏"),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .text_xs()
-                            .text_color(p.success)
-                            .child("✓ 游戏显示模式检测通过：无边框全屏（UseExclusiveFullscreen=0），游戏内覆层可直接叠加显示。")
-                            .into_any_element()
-                    }),
+                            .text_color(p.text_muted)
+                            .child(format!("已累计收录 {} 局战史", self.state.run_history.len())),
+                    ),
             )
+            .when_some(mod_feedback, |el, (ok, msg)| {
+                el.child(
+                    div()
+                        .p(px(10.))
+                        .rounded(px(10.))
+                        .bg(if ok { p.success_soft } else { p.danger_soft })
+                        .border_1()
+                        .border_color(if ok { p.success } else { p.danger })
+                        .text_xs()
+                        .text_color(if ok { p.success } else { p.danger })
+                        .child(msg),
+                )
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(motion::with_bento_entrance(
+                "set-hud-mod-card",
+                self.state.motion_epoch,
+                0,
+                p.comet_accent,
+                14.0,
+                true,
+                hud_mod_card,
+            ))
             // 房间主题插画展廊（三套真实游戏房间场景预览与一键切换）
             .child(
                 div()
@@ -5964,7 +6029,7 @@ impl AtlasApp {
                                 div()
                                     .id(SharedString::from(format!("set-theme-{}", theme.as_str())))
                                     .flex_1()
-                                    .min_w(px(220.))
+                                    .min_w(px(196.))
                                     .cursor_pointer()
                                     .rounded(px(14.))
                                     .overflow_hidden()
@@ -6102,8 +6167,11 @@ impl AtlasApp {
                     )
                     .child(
                         div()
+                            .id("update-log-scroll")
                             .min_w_0()
                             .w_full()
+                            .max_h(px(200.))
+                            .overflow_y_scroll()
                             .overflow_x_hidden()
                             .text_xs()
                             .text_color(p.text_secondary)
@@ -6525,7 +6593,8 @@ impl AtlasApp {
 }
 
 impl Render for AtlasApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.gamepad.set_window_focused(window.is_window_active());
         let p = self.palette();
         let tab = self.state.active_tab;
         let detail_item = self
@@ -6539,6 +6608,9 @@ impl Render for AtlasApp {
             ActiveTab::Characters => self.render_characters(p, cx).into_any_element(),
             ActiveTab::Achievements => self.render_achievements(p, cx).into_any_element(),
             ActiveTab::Planner => self.render_planner(p, cx).into_any_element(),
+            ActiveTab::RunHistory => {
+                crate::views::run_history::render_run_history_view(self, p, cx).into_any_element()
+            }
             ActiveTab::Workshop => self.render_workshop(p, cx).into_any_element(),
             ActiveTab::Settings => self.render_settings(p, cx).into_any_element(),
         };

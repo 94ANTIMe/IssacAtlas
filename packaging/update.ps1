@@ -1616,6 +1616,18 @@ function Run-AppApply {
                 }
                 Write-Output "[cold-update] 已自动代入内置图标 $iconsCopied 张至 $dstIconsDir。"
             }
+            $srcModDir = Join-Path $sourceRoot "mods\isaac_atlas_hud"
+            if (Test-Path -LiteralPath $srcModDir -PathType Container) {
+                $dstModDir = Join-Path $BaseDir "mods\isaac_atlas_hud"
+                if (-not (Test-Path -LiteralPath $dstModDir)) {
+                    New-Item -ItemType Directory -Force -Path $dstModDir | Out-Null
+                }
+                $modFiles = @(Get-ChildItem -LiteralPath $srcModDir -File)
+                foreach ($mf in $modFiles) {
+                    Copy-Item -LiteralPath $mf.FullName -Destination (Join-Path $dstModDir $mf.Name) -Force
+                }
+                Write-Output "[cold-update] 已同步内置原生 HUD 模组文件 $($modFiles.Count) 个至 $dstModDir。"
+            }
         } catch {
             Write-Output "[cold-update][回滚] 写入新版失败，正在自动还原旧版本：$($_.Exception.Message)"
             foreach ($rel in $managedFiles) {

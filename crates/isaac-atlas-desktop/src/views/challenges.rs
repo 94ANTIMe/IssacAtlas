@@ -6,7 +6,7 @@ use isaac_atlas_core::{analyze_challenges, TOTAL_CHALLENGES};
 use crate::app_state::ChallengeFilter;
 use crate::motion;
 use crate::style::Palette;
-use crate::ui::{pill, AtlasApp};
+use crate::ui::AtlasApp;
 
 impl AtlasApp {
     pub(crate) fn render_challenges_view(
@@ -41,6 +41,7 @@ impl AtlasApp {
             // 顶部汇总 + 筛选栏
             .child(
                 div()
+                    .relative()
                     .p(px(16.))
                     .rounded(px(14.))
                     .bg(p.card)
@@ -53,6 +54,7 @@ impl AtlasApp {
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
                     .child(
                         div()
                             .flex()
@@ -69,13 +71,19 @@ impl AtlasApp {
                                         "45 项挑战进度：{completed_total} / {TOTAL_CHALLENGES}"
                                     )),
                             )
-                            .child(pill(
-                                &format!("必做强力奖励 {high_done}/{high_total}"),
+                            .child(motion::vektor_status_pill(
+                                format!("必做强力奖励 {high_done}/{high_total}"),
                                 p.warning,
                                 p.warning_soft,
+                                p.warning,
                             ))
                             .when(!has_save, |el| {
-                                el.child(pill("未加载存档 · 预览模式", p.text_muted, p.neutral_soft))
+                                el.child(motion::vektor_status_pill(
+                                    "未加载存档 · 预览模式",
+                                    p.text_muted,
+                                    p.neutral_soft,
+                                    p.border,
+                                ))
                             }),
                     )
                     .child(
@@ -134,6 +142,7 @@ impl AtlasApp {
                             .min_w_0()
                             .flex()
                             .flex_row()
+                            .items_stretch()
                             .gap(px(10.))
                             .children(pair.into_iter().enumerate().map(|(cidx, ch)| {
                                 let (prio_label, prio_fg, prio_bg) = match ch.priority {
@@ -141,8 +150,15 @@ impl AtlasApp {
                                     2 => ("推荐解锁", p.info, p.info_soft),
                                     _ => ("冲死神补完", p.text_muted, p.neutral_soft),
                                 };
+                                let prio_border = if ch.priority >= 2 { prio_fg } else { p.border };
+                                let rim_accent = if ch.completed {
+                                    p.success
+                                } else {
+                                    p.comet_accent
+                                };
                                 let card = div()
                                     .w_full()
+                                    .h_full()
                                     .p(px(14.))
                                     .rounded(px(14.))
                                     .bg(p.card)
@@ -161,6 +177,7 @@ impl AtlasApp {
                                         div()
                                             .flex()
                                             .flex_row()
+                                            .flex_wrap()
                                             .items_center()
                                             .justify_between()
                                             .gap(px(8.))
@@ -173,10 +190,11 @@ impl AtlasApp {
                                                     .flex_wrap()
                                                     .items_center()
                                                     .gap(px(6.))
-                                                    .child(pill(
-                                                        &format!("#{:02}", ch.id),
+                                                    .child(motion::vektor_status_pill(
+                                                        format!("#{:02}", ch.id),
                                                         p.accent,
                                                         p.accent_soft,
+                                                        p.accent,
                                                     ))
                                                     .child(
                                                         div()
@@ -193,11 +211,26 @@ impl AtlasApp {
                                                     ),
                                             )
                                             .child(if !has_save {
-                                                pill("未加载", p.text_muted, p.neutral_soft)
+                                                motion::vektor_status_pill(
+                                                    "未加载",
+                                                    p.text_muted,
+                                                    p.neutral_soft,
+                                                    p.border,
+                                                )
                                             } else if ch.completed {
-                                                pill("已完成", p.success, p.success_soft)
+                                                motion::vektor_status_pill(
+                                                    "已完成",
+                                                    p.success,
+                                                    p.success_soft,
+                                                    p.success,
+                                                )
                                             } else {
-                                                pill("未完成", p.danger, p.danger_soft)
+                                                motion::vektor_status_pill(
+                                                    "未完成",
+                                                    p.danger,
+                                                    p.danger_soft,
+                                                    p.danger,
+                                                )
                                             }),
                                     )
                                     // 规则简介
@@ -208,19 +241,27 @@ impl AtlasApp {
                                             .line_height(relative(1.45))
                                             .child(ch.rule_summary_zh),
                                     )
-                                    // 底部：终点 + 优先度 + 奖励
+                                    // 底部：终点 + 优先度 + 奖励（mt_auto 保持双列底边对齐）
                                     .child(
                                         div()
+                                            .mt_auto()
+                                            .pt(px(2.))
                                             .flex()
                                             .flex_row()
                                             .flex_wrap()
                                             .items_center()
                                             .gap(px(6.))
-                                            .child(pill(prio_label, prio_fg, prio_bg))
-                                            .child(pill(
-                                                &format!("终点：{}", ch.goal_boss_zh),
+                                            .child(motion::vektor_status_pill(
+                                                prio_label,
+                                                prio_fg,
+                                                prio_bg,
+                                                prio_border,
+                                            ))
+                                            .child(motion::vektor_status_pill(
+                                                format!("终点：{}", ch.goal_boss_zh),
                                                 p.text_secondary,
                                                 p.card_alt,
+                                                p.border,
                                             ))
                                             .child(
                                                 div()
@@ -236,14 +277,14 @@ impl AtlasApp {
                                     );
 
                                 let idx = ridx * 2 + cidx;
-                                div().flex_1().min_w_0().child(
+                                div().flex_1().min_w_0().flex().flex_col().child(
                                     motion::with_bento_entrance(
                                         SharedString::from(format!("ch-card-{}", ch.id)),
                                         epoch,
                                         (idx as u64).min(12) * 20,
-                                        p.comet_accent,
+                                        rim_accent,
                                         14.0,
-                                        false,
+                                        true,
                                         card,
                                     ),
                                 )

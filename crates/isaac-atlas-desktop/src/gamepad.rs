@@ -1,10 +1,16 @@
 //! 原生 Windows 双引擎手柄驱动：有线 DualSense (PS5 / DS5 USB HID) + XInput，外加全局键盘热键 Alt+I。
 //!
 //! - 零额外第三方 Crate 依赖，纯 Win32 系统 DLL（`setupapi.dll` / `hid.dll` / `xinput1_4.dll` / `user32.dll`）。
-//! - 有线 DS5 以 `FILE_SHARE_READ | FILE_SHARE_WRITE` 共享只读打开，不与游戏本体或 Steam Input 抢占设备。
+//! - 有线 DS5 以 `FILE_SHARE_READ | FILE_SHARE_WRITE` 共享只读打开，通过 `HidP_GetCaps` 精确匹配
+//!   `UsagePage == 0x01 && Usage == 0x05`（Generic Desktop / Gamepad）且 `InputReportByteLength >= 64` 的接口，
+//!   不与音频/触控等辅助 HID 接口混淆，也不与游戏本体或 Steam Input 抢占设备。
+//! - Overlapped HID 异步读取使用长生命周期堆分配缓冲区，并在 `CancelIo` 后强制阻塞等待
+//!   `GetOverlappedResult(..., TRUE)` 完成 IRP 清理，杜绝栈/堆 UAF 崩溃。
+//! - 焦点门控 + 无锁空闲检测：后台无焦点或禁用时以 250ms 深度休眠，UI 空闲轮询零互斥锁开销。
 //! - 专属呼出组合键：**先长按 R1 (≥200ms) 再按 L1**（兼容 XInput 的先长按 RB 再按 LB；键盘备用 `Alt+I`）。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +41,9 @@ pub enum GamepadAction {
     ScrollDown,
 }
 
+/// 语义事件类型别名（与 `GamepadAction` 完全等价，方便新旧调用方统一使用）。
+pub type GamepadEvent = GamepadAction;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GamepadKind {
     DualSenseWired,
@@ -48,24 +57,84 @@ impl GamepadKind {
             GamepadKind::XInput => "已连接 XInput 手柄",
         }
     }
+
+    fn to_atomic_u8(kind: Option<Self>) -> u8 {
+        match kind {
+            None => 0,
+            Some(GamepadKind::DualSenseWired) => 1,
+            Some(GamepadKind::XInput) => 2,
+        }
+    }
+
+    fn from_atomic_u8(val: u8) -> Option<Self> {
+        match val {
+            1 => Some(GamepadKind::DualSenseWired),
+            2 => Some(GamepadKind::XInput),
+            _ => None,
+        }
+    }
 }
 
-#[derive(Default)]
 struct GamepadShared {
-    connected: Option<GamepadKind>,
-    queue: VecDeque<GamepadAction>,
-    r1_holding: bool,
+    enabled: AtomicBool,
+    window_focused: AtomicBool,
+    connected_kind: AtomicU8,
+    r1_holding: AtomicBool,
+    pending_events: AtomicBool,
+    queue: Mutex<VecDeque<GamepadAction>>,
+}
+
+impl Default for GamepadShared {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(true),
+            window_focused: AtomicBool::new(true),
+            connected_kind: AtomicU8::new(0),
+            r1_holding: AtomicBool::new(false),
+            pending_events: AtomicBool::new(false),
+            queue: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+impl GamepadShared {
+    #[cfg(any(windows, test))]
+    fn push_event(&self, event: GamepadAction) {
+        if let Ok(mut q) = self.queue.lock() {
+            if q.len() < 32 {
+                q.push_back(event);
+                self.pending_events.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn push_events(&self, events: &[GamepadAction]) {
+        if events.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = self.queue.lock() {
+            for &a in events {
+                if q.len() < 32 {
+                    q.push_back(a);
+                }
+            }
+            if !q.is_empty() {
+                self.pending_events.store(true, Ordering::Release);
+            }
+        }
+    }
 }
 
 /// 线程安全的手柄服务句柄，由桌面端主视图轮询消费动作。
 #[derive(Clone)]
 pub struct GamepadService {
-    shared: Arc<Mutex<GamepadShared>>,
+    shared: Arc<GamepadShared>,
 }
 
 impl GamepadService {
     pub fn start() -> Self {
-        let shared = Arc::new(Mutex::new(GamepadShared::default()));
+        let shared = Arc::new(GamepadShared::default());
         #[cfg(windows)]
         {
             let shared_bg = shared.clone();
@@ -77,20 +146,85 @@ impl GamepadService {
         Self { shared }
     }
 
+    /// 启用或暂停手柄监听（禁用时后台线程进入 250ms 深度休眠）。
+    pub fn set_enabled(&self, enabled: bool) {
+        self.shared.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.shared.r1_holding.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.shared.enabled.load(Ordering::Acquire)
+    }
+
+    /// 通知后台线程当前窗口/覆层是否处于焦点状态（失焦时 250ms 休眠，零 HID/XInput 轮询开销）。
+    pub fn set_window_focused(&self, focused: bool) {
+        self.shared.window_focused.store(focused, Ordering::Release);
+        if !focused {
+            self.shared.r1_holding.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn is_window_focused(&self) -> bool {
+        self.shared.window_focused.load(Ordering::Acquire)
+    }
+
+    /// 无锁快速检查当前是否有待消费的手柄事件（空闲时 UI 无需获取任何 Mutex）。
+    pub fn has_pending_events(&self) -> bool {
+        self.shared.pending_events.load(Ordering::Acquire)
+    }
+
+    /// 无锁读取当前已连接的手柄类型。
     pub fn connected_kind(&self) -> Option<GamepadKind> {
-        self.shared.lock().ok().and_then(|s| s.connected)
+        GamepadKind::from_atomic_u8(self.shared.connected_kind.load(Ordering::Acquire))
     }
 
+    /// 无锁读取是否处于「长按 R1 已就绪」状态。
     pub fn is_r1_holding(&self) -> bool {
-        self.shared.lock().map(|s| s.r1_holding).unwrap_or(false)
+        self.shared.r1_holding.load(Ordering::Acquire)
     }
 
-    pub fn drain_actions(&self) -> Vec<GamepadAction> {
-        let Ok(mut guard) = self.shared.lock() else {
+    /// 无锁一次性读取手柄状态：`(connected_kind, r1_holding)`。
+    pub fn status(&self) -> (Option<GamepadKind>, bool) {
+        (self.connected_kind(), self.is_r1_holding())
+    }
+
+    /// 消费所有待处理手柄事件（无事件时零锁快速返回空向量）。
+    pub fn poll_events(&self) -> Vec<GamepadEvent> {
+        if !self.has_pending_events() {
+            return Vec::new();
+        }
+        let Ok(mut guard) = self.shared.queue.lock() else {
             return Vec::new();
         };
-        guard.queue.drain(..).collect()
+        let events: Vec<GamepadEvent> = guard.drain(..).collect();
+        self.shared.pending_events.store(false, Ordering::Release);
+        events
     }
+
+    /// 兼容旧名：`poll_events()` 别名。
+    pub fn drain_events(&self) -> Vec<GamepadEvent> {
+        self.poll_events()
+    }
+
+    /// 兼容桌面端现有调用：`poll_events()` 别名。
+    pub fn drain_actions(&self) -> Vec<GamepadAction> {
+        self.poll_events()
+    }
+}
+
+/// 校验 HID `HIDP_CAPS` 是否为标准 DualSense 游戏手柄接口（Generic Desktop / Gamepad，输入报告 ≥ 64 字节）。
+pub fn is_dualsense_gamepad_caps(
+    usage_page: u16,
+    usage: u16,
+    input_report_byte_length: u16,
+) -> bool {
+    const HID_USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x0001;
+    const HID_USAGE_GENERIC_GAMEPAD: u16 = 0x0005;
+    usage_page == HID_USAGE_PAGE_GENERIC_DESKTOP
+        && usage == HID_USAGE_GENERIC_GAMEPAD
+        && input_report_byte_length >= 64
 }
 
 /// 归一化后的瞬时手柄按钮状态（同时适用于有线 DS5 与 XInput）。
@@ -162,6 +296,14 @@ impl PadEdgeDecoder {
             dir_repeat_at: None,
             scroll_repeat_at: None,
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.prev = RawPadSnapshot::default();
+        self.r1_pressed_at = None;
+        self.combo_fired_this_r1 = false;
+        self.dir_repeat_at = None;
+        self.scroll_repeat_at = None;
     }
 
     pub fn update(&mut self, cur: RawPadSnapshot, now: Instant) -> (Vec<GamepadAction>, bool) {
@@ -270,7 +412,29 @@ impl PadEdgeDecoder {
 }
 
 #[cfg(windows)]
-fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
+#[repr(C)]
+#[derive(Default)]
+struct HidpCaps {
+    usage: u16,
+    usage_page: u16,
+    input_report_byte_length: u16,
+    output_report_byte_length: u16,
+    feature_report_byte_length: u16,
+    reserved: [u16; 17],
+    number_link_collection_nodes: u16,
+    number_input_button_caps: u16,
+    number_input_value_caps: u16,
+    number_input_data_indices: u16,
+    number_output_button_caps: u16,
+    number_output_value_caps: u16,
+    number_output_data_indices: u16,
+    number_feature_button_caps: u16,
+    number_feature_value_caps: u16,
+    number_feature_data_indices: u16,
+}
+
+#[cfg(windows)]
+fn win_gamepad_loop(shared: Arc<GamepadShared>) {
     use std::ffi::c_void;
 
     const SONY_VID: u16 = 0x054C;
@@ -285,8 +449,10 @@ fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     const INVALID_HANDLE_VALUE: isize = -1;
+    const ERROR_OPERATION_ABORTED: u32 = 995;
     const ERROR_IO_PENDING: u32 = 997;
     const WAIT_OBJECT_0: u32 = 0;
+    const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -346,7 +512,13 @@ fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
     #[link(name = "hid")]
     extern "system" {
         fn HidD_GetHidGuid(hid_guid: *mut Guid);
-        fn HidD_GetAttributes(hid_device_object: isize, attributes: *mut HiddAttributes) -> i32;
+        fn HidD_GetAttributes(hid_device_object: isize, attributes: *mut HiddAttributes) -> u8;
+        fn HidD_GetPreparsedData(
+            hid_device_object: isize,
+            preparsed_data: *mut *mut c_void,
+        ) -> u8;
+        fn HidD_FreePreparsedData(preparsed_data: *mut c_void) -> u8;
+        fn HidP_GetCaps(preparsed_data: *mut c_void, capabilities: *mut HidpCaps) -> i32;
     }
 
     #[link(name = "setupapi")]
@@ -399,6 +571,7 @@ fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
             initial_state: i32,
             name: *const u16,
         ) -> isize;
+        fn ResetEvent(h_event: isize) -> i32;
         fn WaitForSingleObject(handle: isize, millis: u32) -> u32;
         fn GetOverlappedResult(
             file: isize,
@@ -425,14 +598,16 @@ fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
             if hmod != 0 {
                 let proc = unsafe { GetProcAddress(hmod, b"XInputGetState\0".as_ptr()) };
                 if !proc.is_null() {
-                    return Some(unsafe { std::mem::transmute::<*const c_void, XInputGetStateFn>(proc) });
+                    return Some(unsafe {
+                        std::mem::transmute::<*const c_void, XInputGetStateFn>(proc)
+                    });
                 }
             }
         }
         None
     };
 
-    let open_wired_dualsense = || -> Option<isize> {
+    let open_wired_dualsense = || -> Option<(isize, u32)> {
         unsafe {
             let mut guid = Guid::default();
             HidD_GetHidGuid(&mut guid);
@@ -454,7 +629,14 @@ fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
                     flags: 0,
                     reserved: 0,
                 };
-                if SetupDiEnumDeviceInterfaces(dev_set, std::ptr::null(), &guid, idx, &mut if_data) == 0 {
+                if SetupDiEnumDeviceInterfaces(
+                    dev_set,
+                    std::ptr::null(),
+                    &guid,
+                    idx,
+                    &mut if_data,
+                ) == 0
+                {
                     break;
                 }
                 idx += 1;
@@ -473,7 +655,11 @@ fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
                 }
                 let mut detail_buf = vec![0u8; req_size as usize];
                 // SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize 在 x64 Windows 为 8
-                let cb_detail: u32 = if std::mem::size_of::<usize>() == 8 { 8 } else { 6 };
+                let cb_detail: u32 = if std::mem::size_of::<usize>() == 8 {
+                    8
+                } else {
+                    6
+                };
                 detail_buf[0..4].copy_from_slice(&cb_detail.to_le_bytes());
 
                 if SetupDiGetDeviceInterfaceDetailW(
@@ -508,12 +694,29 @@ fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
                     product_id: 0,
                     version_number: 0,
                 };
-                if HidD_GetAttributes(handle, &mut attrs) != 0
+                let vid_pid_match = HidD_GetAttributes(handle, &mut attrs) != 0
                     && attrs.vendor_id == SONY_VID
-                    && (attrs.product_id == DS5_PID || attrs.product_id == DS5_EDGE_PID)
-                {
-                    found = Some(handle);
-                    break;
+                    && (attrs.product_id == DS5_PID || attrs.product_id == DS5_EDGE_PID);
+
+                if vid_pid_match {
+                    let mut preparsed: *mut c_void = std::ptr::null_mut();
+                    if HidD_GetPreparsedData(handle, &mut preparsed) != 0 && !preparsed.is_null() {
+                        let mut caps = HidpCaps::default();
+                        let status = HidP_GetCaps(preparsed, &mut caps);
+                        HidD_FreePreparsedData(preparsed);
+
+                        if status == HIDP_STATUS_SUCCESS
+                            && is_dualsense_gamepad_caps(
+                                caps.usage_page,
+                                caps.usage,
+                                caps.input_report_byte_length,
+                            )
+                        {
+                            let report_len = (caps.input_report_byte_length as u32).clamp(64, 78);
+                            found = Some((handle, report_len));
+                            break;
+                        }
+                    }
                 }
                 CloseHandle(handle);
             }
@@ -523,53 +726,86 @@ fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
     };
 
     let xinput_fn = load_xinput();
-    let mut ds5_handle: Option<isize> = None;
+    let mut ds5_handle: Option<(isize, u32)> = None;
     let ds5_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-    let mut last_ds5_scan = Instant::now() - Duration::from_secs(5);
+    let ds5_event_valid = ds5_event != 0 && ds5_event != INVALID_HANDLE_VALUE;
+
+    // 长生命周期堆分配 Overlapped 与读缓冲区，确保在整个异步 IRP 生命周期内地址稳定、永不失效。
+    let mut ds5_buf: Box<[u8; 78]> = Box::new([0u8; 78]);
+    let mut ds5_ov: Box<Overlapped> = Box::new(Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        h_event: ds5_event,
+    });
+
+    let mut last_reconnect_scan = Instant::now() - Duration::from_secs(5);
+    let mut last_xinput_slot: Option<u32> = None;
     let mut decoder = PadEdgeDecoder::new();
     let mut last_ds5_snap = RawPadSnapshot::default();
     let mut prev_alt_i = false;
+    let mut was_sleeping = false;
 
     loop {
+        // 0. 焦点门控与开关门控：失焦或禁用时以 250ms 深度休眠，不做任何 HID/XInput 轮询
+        let active_allowed =
+            shared.enabled.load(Ordering::Acquire) && shared.window_focused.load(Ordering::Acquire);
+        if !active_allowed {
+            if !was_sleeping {
+                decoder.reset();
+                prev_alt_i = false;
+                shared.r1_holding.store(false, Ordering::Release);
+                was_sleeping = true;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        was_sleeping = false;
+
         let now = Instant::now();
 
-        // 0. 键盘备用全局快捷键 Alt + I（防抖边沿触发）
+        // 1. 键盘备用全局快捷键 Alt + I（防抖边沿触发）
         let alt_down = unsafe { (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0 };
         let i_down = unsafe { (GetAsyncKeyState(0x49) as u16 & 0x8000) != 0 };
         let alt_i = alt_down && i_down;
         if alt_i && !prev_alt_i {
-            if let Ok(mut g) = shared.lock() {
-                g.queue.push_back(GamepadAction::ToggleOverlay);
-            }
+            shared.push_event(GamepadAction::ToggleOverlay);
         }
         prev_alt_i = alt_i;
 
-        // 1. 优先尝试有线 DualSense (DS5) 原生 USB HID
-        if ds5_handle.is_none() && now.duration_since(last_ds5_scan) >= Duration::from_millis(1500) {
-            last_ds5_scan = now;
+        // 2. 断连状态下每 2.0 秒才重新枚举设备，避免高频扫描
+        let reconnect_due = now.duration_since(last_reconnect_scan) >= Duration::from_secs(2);
+        if ds5_handle.is_none() && ds5_event_valid && reconnect_due {
+            last_reconnect_scan = now;
             ds5_handle = open_wired_dualsense();
         }
 
         let mut active_kind: Option<GamepadKind> = None;
         let mut active_snap: Option<RawPadSnapshot> = None;
 
-        if let Some(h) = ds5_handle {
-            let mut buf = [0u8; 78];
-            let mut ov = Overlapped {
+        // 3. 优先读取有线 DualSense (DS5) 原生 USB HID
+        if let Some((h, report_len)) = ds5_handle {
+            ds5_buf.fill(0);
+            *ds5_ov = Overlapped {
                 internal: 0,
                 internal_high: 0,
                 offset: 0,
                 offset_high: 0,
                 h_event: ds5_event,
             };
+            unsafe {
+                ResetEvent(ds5_event);
+            }
+
             let mut read_bytes = 0u32;
             let ok = unsafe {
                 ReadFile(
                     h,
-                    buf.as_mut_ptr(),
-                    64,
+                    ds5_buf.as_mut_ptr(),
+                    report_len,
                     &mut read_bytes,
-                    &mut ov,
+                    ds5_ov.as_mut(),
                 )
             };
             let mut got_report = false;
@@ -582,18 +818,32 @@ fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
                     let wait = unsafe { WaitForSingleObject(ds5_event, 14) };
                     if wait == WAIT_OBJECT_0 {
                         let mut xfer = 0u32;
-                        if unsafe { GetOverlappedResult(h, &mut ov, &mut xfer, 0) } != 0 {
+                        if unsafe { GetOverlappedResult(h, ds5_ov.as_mut(), &mut xfer, 0) } != 0 {
                             got_report = xfer >= 11;
                         } else {
                             disconnected = true;
                         }
                     } else {
+                        // 超时：发起 CancelIo 并强制阻塞等待 IRP 彻底完成/取消后再继续使用缓冲区
                         unsafe {
                             CancelIo(h);
                         }
-                        // 超时无新报告但设备仍在线，沿用上一帧快照维持长按计时
-                        active_kind = Some(GamepadKind::DualSenseWired);
-                        active_snap = Some(last_ds5_snap);
+                        let mut xfer = 0u32;
+                        let cancel_res =
+                            unsafe { GetOverlappedResult(h, ds5_ov.as_mut(), &mut xfer, 1) };
+                        if cancel_res != 0 {
+                            // 极少数竞态：在 CancelIo 生效前内核恰好完成了读取
+                            got_report = xfer >= 11;
+                        } else {
+                            let cancel_err = unsafe { GetLastError() };
+                            if cancel_err == ERROR_OPERATION_ABORTED {
+                                // 正常取消超时：设备仍在线，沿用上一帧快照维持长按计时
+                                active_kind = Some(GamepadKind::DualSenseWired);
+                                active_snap = Some(last_ds5_snap);
+                            } else {
+                                disconnected = true;
+                            }
+                        }
                     }
                 } else {
                     disconnected = true;
@@ -606,8 +856,9 @@ fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
                 }
                 ds5_handle = None;
                 last_ds5_snap = RawPadSnapshot::default();
+                last_reconnect_scan = now;
             } else if got_report {
-                if let Some(snap) = parse_dualsense_usb_report(&buf) {
+                if let Some(snap) = parse_dualsense_usb_report(&ds5_buf[..report_len as usize]) {
                     last_ds5_snap = snap;
                     active_kind = Some(GamepadKind::DualSenseWired);
                     active_snap = Some(snap);
@@ -618,16 +869,16 @@ fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
             }
         }
 
-        // 2. 若未连接有线 DS5，则回退 XInput（避免同一手柄开 Steam Input 时重复触发！）
+        // 4. 若未连接有线 DS5，则回退 XInput（仅当已连接槽位或到了 2.0s 重连检测窗口时扫描）
         if active_kind.is_none() {
             if let Some(get_state) = xinput_fn {
-                for slot in 0..4u32 {
+                let try_slot = |slot: u32| -> Option<RawPadSnapshot> {
                     let mut st = XInputState::default();
                     let res = unsafe { get_state(slot, &mut st) };
                     if res == 0 {
                         let b = st.gamepad.w_buttons;
                         let dz = 11_000i16;
-                        let snap = RawPadSnapshot {
+                        Some(RawPadSnapshot {
                             up: (b & 0x0001) != 0 || st.gamepad.s_thumb_ly > dz,
                             down: (b & 0x0002) != 0 || st.gamepad.s_thumb_ly < -dz,
                             left: (b & 0x0004) != 0 || st.gamepad.s_thumb_lx < -dz,
@@ -640,32 +891,58 @@ fn win_gamepad_loop(shared: Arc<Mutex<GamepadShared>>) {
                             action_y: (b & 0x8000) != 0,
                             scroll_up: st.gamepad.s_thumb_ry > 14_000,
                             scroll_down: st.gamepad.s_thumb_ry < -14_000,
-                        };
+                        })
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(slot) = last_xinput_slot {
+                    if let Some(snap) = try_slot(slot) {
                         active_kind = Some(GamepadKind::XInput);
                         active_snap = Some(snap);
-                        break;
+                    } else {
+                        last_xinput_slot = None;
+                        last_reconnect_scan = now;
+                    }
+                } else if reconnect_due {
+                    last_reconnect_scan = now;
+                    for slot in 0..4u32 {
+                        if let Some(snap) = try_slot(slot) {
+                            last_xinput_slot = Some(slot);
+                            active_kind = Some(GamepadKind::XInput);
+                            active_snap = Some(snap);
+                            break;
+                        }
                     }
                 }
             }
+        } else {
+            last_xinput_slot = None;
         }
 
         if let Some(snap) = active_snap {
             let (actions, r1_ready) = decoder.update(snap, now);
-            if let Ok(mut g) = shared.lock() {
-                g.connected = active_kind;
-                g.r1_holding = r1_ready;
-                for a in actions {
-                    if g.queue.len() < 32 {
-                        g.queue.push_back(a);
-                    }
-                }
-            }
-        } else if let Ok(mut g) = shared.lock() {
-            g.connected = None;
-            g.r1_holding = false;
-        }
+            shared
+                .connected_kind
+                .store(GamepadKind::to_atomic_u8(active_kind), Ordering::Release);
+            shared.r1_holding.store(r1_ready, Ordering::Release);
+            shared.push_events(&actions);
 
-        std::thread::sleep(Duration::from_millis(16));
+            // 已连接状态：DS5 的 WaitForSingleObject 已消耗 ~14ms，附加 10ms 达成 ~40Hz；XInput 20ms 达成 ~50Hz
+            let sleep_ms = if active_kind == Some(GamepadKind::DualSenseWired) {
+                10
+            } else {
+                20
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+        } else {
+            shared.connected_kind.store(0, Ordering::Release);
+            shared.r1_holding.store(false, Ordering::Release);
+            decoder.reset();
+            // 聚焦但未连接手柄：100ms 低功耗间隔（重连扫描严格按 2.0s 节流，同时保持 Alt+I 快捷响应）
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -712,5 +989,46 @@ mod tests {
         // 3. 松开 R1 与 L1 -> 不应误触发 NextTab / PrevTab
         let (a3, _) = dec.update(RawPadSnapshot::default(), t0 + Duration::from_millis(320));
         assert!(a3.is_empty());
+    }
+
+    #[test]
+    fn dualsense_hid_caps_filter_accepts_only_gamepad_interface() {
+        assert!(is_dualsense_gamepad_caps(0x01, 0x05, 64));
+        assert!(is_dualsense_gamepad_caps(0x01, 0x05, 78));
+        // Reject audio / vendor / consumer / short-report interfaces
+        assert!(!is_dualsense_gamepad_caps(0x0C, 0x01, 64));
+        assert!(!is_dualsense_gamepad_caps(0x01, 0x04, 64));
+        assert!(!is_dualsense_gamepad_caps(0x01, 0x05, 32));
+        #[cfg(windows)]
+        assert_eq!(std::mem::size_of::<HidpCaps>(), 64);
+    }
+
+    #[test]
+    fn gamepad_service_focus_gate_and_lock_free_event_drain() {
+        let shared = Arc::new(GamepadShared::default());
+        let svc = GamepadService {
+            shared: shared.clone(),
+        };
+        assert!(svc.is_enabled());
+        assert!(svc.is_window_focused());
+        assert!(!svc.has_pending_events());
+        assert!(svc.poll_events().is_empty());
+        assert_eq!(svc.status(), (None, false));
+
+        shared.push_event(GamepadAction::Confirm);
+        shared.push_event(GamepadAction::NextTab);
+        assert!(svc.has_pending_events());
+        assert_eq!(
+            svc.poll_events(),
+            vec![GamepadAction::Confirm, GamepadAction::NextTab]
+        );
+        assert!(!svc.has_pending_events());
+        assert!(svc.drain_events().is_empty());
+        assert!(svc.drain_actions().is_empty());
+
+        svc.set_window_focused(false);
+        assert!(!svc.is_window_focused());
+        svc.set_enabled(false);
+        assert!(!svc.is_enabled());
     }
 }

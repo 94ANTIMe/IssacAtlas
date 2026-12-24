@@ -5,6 +5,7 @@ use gpui_kit::{prelude::*, *};
 use isaac_atlas_core::{EditorPreset, MarkCompletion, MarkKind, SaveSource, CHALLENGES};
 
 use crate::app_state::{EditorCategory, WorkshopSubTab};
+use crate::motion;
 use crate::platform::{backups_dir, open_external};
 use crate::style::Palette;
 use crate::ui::{mark_short_zh, pill, short_name_glyph, AtlasApp};
@@ -32,6 +33,7 @@ impl AtlasApp {
             // 子页签导航栏
             .child(
                 div()
+                    .relative()
                     .p(px(6.))
                     .rounded(px(14.))
                     .bg(p.card)
@@ -42,6 +44,7 @@ impl AtlasApp {
                     .flex_row()
                     .flex_wrap()
                     .gap(px(6.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
                     .children([
                         (WorkshopSubTab::Editor, "快捷修改器".to_string()),
                         (
@@ -140,6 +143,7 @@ impl AtlasApp {
     ) -> impl IntoElement {
         if self.state.active_snapshot.is_none() {
             return div()
+                .relative()
                 .p(px(28.))
                 .rounded(px(16.))
                 .bg(p.card)
@@ -150,6 +154,7 @@ impl AtlasApp {
                 .flex_col()
                 .items_center()
                 .gap(px(10.))
+                .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
                 .child(
                     div()
                         .text_base()
@@ -202,6 +207,7 @@ impl AtlasApp {
             // 顶部安全护栏 + 提交操作条
             .child(
                 div()
+                    .relative()
                     .p(px(16.))
                     .rounded(px(16.))
                     .bg(p.card)
@@ -211,6 +217,15 @@ impl AtlasApp {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
+                    .child(motion::vektor_top_rim(
+                        0.0,
+                        if isaac_running {
+                            p.danger
+                        } else {
+                            p.comet_accent
+                        },
+                        16.0,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -227,33 +242,37 @@ impl AtlasApp {
                                     .items_center()
                                     .gap(px(8.))
                                     .child(if isaac_running {
-                                        pill(
+                                        motion::vektor_status_pill(
                                             "isaac-ng.exe 运行中 · 已阻止覆写当前档",
                                             p.danger,
                                             p.danger_soft,
+                                            p.danger,
                                         )
                                     } else {
-                                        pill(
+                                        motion::vektor_status_pill(
                                             "游戏未运行 · 安全写入就绪",
                                             p.success,
                                             p.success_soft,
+                                            p.success,
                                         )
                                     })
                                     .when(is_cloud, |el| {
-                                        el.child(pill(
+                                        el.child(motion::vektor_status_pill(
                                             "Steam 云存档：关闭游戏再写 · 进游戏 Stats→Secrets 按 Alt+F2 同步成就",
                                             p.warning,
                                             p.warning_soft,
+                                            p.warning,
                                         ))
                                     })
-                                    .child(pill(
-                                        &format!("待提交改动：{changes} 项"),
+                                    .child(motion::vektor_status_pill(
+                                        format!("待提交改动：{changes} 项"),
                                         if changes > 0 { p.accent } else { p.text_muted },
                                         if changes > 0 {
                                             p.accent_soft
                                         } else {
                                             p.neutral_soft
                                         },
+                                        if changes > 0 { p.accent } else { p.border },
                                     )),
                             )
                             .child(
@@ -414,12 +433,15 @@ impl AtlasApp {
                         )
                     }),
             )
-            // 一键预设 Bento
+            // 一键预设 Bento（严格等宽三列，避免 2+1 孤立折行）
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .flex_wrap()
+                    .items_stretch()
                     .gap(px(10.))
                     .children([
                         EditorPreset::UnlockAllCharacters,
@@ -428,8 +450,9 @@ impl AtlasApp {
                     ].into_iter().map(|preset| {
                         div()
                             .id(SharedString::from(format!("ed-preset-{preset:?}")))
+                            .relative()
                             .flex_1()
-                            .min_w(px(210.))
+                            .min_w(px(190.))
                             .cursor_pointer()
                             .p(px(12.))
                             .rounded(px(14.))
@@ -446,12 +469,15 @@ impl AtlasApp {
                             .flex()
                             .flex_col()
                             .gap(px(4.))
+                            .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(6.))
                                     .child(
                                         div()
                                             .text_xs()
@@ -459,7 +485,12 @@ impl AtlasApp {
                                             .text_color(p.text)
                                             .child(preset.label_zh()),
                                     )
-                                    .child(pill("载入草稿", p.accent, p.accent_soft)),
+                                    .child(motion::vektor_status_pill(
+                                        "载入草稿",
+                                        p.accent,
+                                        p.accent_soft,
+                                        p.accent,
+                                    )),
                             )
                             .child(
                                 div()
@@ -565,19 +596,23 @@ impl AtlasApp {
             .find(|c| c.0 == sel_cid)
             .map(|c| c.1.clone())
             .unwrap_or_else(|| format!("角色 #{sel_cid}"));
+        let sel_hard_cnt = MarkKind::ALL_POST_IT
+            .iter()
+            .filter(|&&m| self.state.effective_mark(sel_cid, m).is_hard())
+            .count();
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_start()
+            .flex_col()
             .gap(px(14.))
-            // 左侧角色选择池
+            // 顶部紧凑型全宽角色选择条（约 3-4 行紧凑芯片，彻底消除左右分栏留白）
             .child(
                 div()
-                    .w(px(280.))
-                    .flex_shrink_0()
-                    .p(px(12.))
+                    .relative()
+                    .w_full()
+                    .p(px(14.))
                     .rounded(px(14.))
                     .bg(p.card)
                     .border_1()
@@ -585,16 +620,37 @@ impl AtlasApp {
                     .shadow(p.card_shadows())
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(8.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text_muted)
-                            .child("选择角色（34 名表/堕化角色）"),
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text_muted)
+                                    .child("选择角色（34 名表/里角色）"),
+                            )
+                            .child(motion::vektor_status_pill(
+                                format!("当前：{sel_name} · {sel_hard_cnt}/12"),
+                                if sel_hard_cnt == 12 { p.success } else { p.accent },
+                                if sel_hard_cnt == 12 {
+                                    p.success_soft
+                                } else {
+                                    p.accent_soft
+                                },
+                                if sel_hard_cnt == 12 { p.success } else { p.accent },
+                            )),
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .flex_row()
                             .flex_wrap()
@@ -605,11 +661,19 @@ impl AtlasApp {
                                     .iter()
                                     .filter(|&&m| self.state.effective_mark(cid, m).is_hard())
                                     .count();
+                                let full_hard = hard_cnt == 12;
+                                let (cnt_fg, cnt_bg, cnt_border) = if full_hard {
+                                    (p.success, p.success_soft, p.success)
+                                } else if active {
+                                    (p.accent, p.accent_soft, p.accent)
+                                } else {
+                                    (p.text_muted, p.card, p.border)
+                                };
                                 div()
                                     .id(SharedString::from(format!("ed-char-{cid}")))
                                     .cursor_pointer()
-                                    .px(px(8.))
-                                    .py(px(5.))
+                                    .px(px(7.))
+                                    .py(px(4.))
                                     .rounded(px(8.))
                                     .bg(if active {
                                         p.card_selected
@@ -618,32 +682,58 @@ impl AtlasApp {
                                     })
                                     .border_1()
                                     .border_color(if active { p.accent } else { p.border })
-                                    .text_xs()
-                                    .font_weight(if active {
-                                        FontWeight::BOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if active {
-                                        p.accent
-                                    } else if tainted {
-                                        p.text
-                                    } else {
-                                        p.text_secondary
-                                    })
+                                    .hover(|s| if active { s } else { s.bg(p.card_hover) })
                                     .on_click(cx.listener(move |this, _, _w, cx| {
                                         this.state.editor_selected_char_id = cid;
                                         cx.notify();
                                     }))
-                                    .child(format!("{name} {hard_cnt}/12"))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .when_some(
+                                        self.state.char_icon_path_for(cid).cloned(),
+                                        |el, path| {
+                                            el.child(
+                                                img(path)
+                                                    .w(px(18.))
+                                                    .h(px(18.))
+                                                    .object_fit(ObjectFit::Contain),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active {
+                                                p.accent
+                                            } else if tainted {
+                                                p.text
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .whitespace_nowrap()
+                                            .child(name),
+                                    )
+                                    .child(motion::vektor_status_pill(
+                                        format!("{hard_cnt}/12"),
+                                        cnt_fg,
+                                        cnt_bg,
+                                        cnt_border,
+                                    ))
                             })),
                     ),
             )
-            // 右侧 12 标记点选矩阵
+            // 底部全宽 12 标记点选面板（严格 4×3 等宽网格，零右侧锯齿与底部空白）
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(340.))
+                    .relative()
+                    .w_full()
                     .p(px(16.))
                     .rounded(px(14.))
                     .bg(p.card)
@@ -653,6 +743,7 @@ impl AtlasApp {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
                     .child(
                         div()
                             .flex()
@@ -665,6 +756,7 @@ impl AtlasApp {
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(8.))
                                     .when_some(
@@ -684,12 +776,23 @@ impl AtlasApp {
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(p.text)
                                             .child(format!("{sel_name} · 12 项通关标记")),
-                                    ),
+                                    )
+                                    .child(motion::vektor_status_pill(
+                                        format!("{sel_hard_cnt} / 12 红标"),
+                                        if sel_hard_cnt == 12 { p.success } else { p.danger },
+                                        if sel_hard_cnt == 12 {
+                                            p.success_soft
+                                        } else {
+                                            p.danger_soft
+                                        },
+                                        if sel_hard_cnt == 12 { p.success } else { p.danger },
+                                    )),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_wrap()
                                     .gap(px(6.))
                                     .child(
                                         div()
@@ -704,6 +807,7 @@ impl AtlasApp {
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.danger)
+                                            .hover(|s| s.bg(p.card_hover))
                                             .on_click(cx.listener(move |this, _, _w, cx| {
                                                 this.state.set_char_all_marks(
                                                     sel_cid,
@@ -725,6 +829,7 @@ impl AtlasApp {
                                             .border_color(p.border)
                                             .text_xs()
                                             .text_color(p.text_secondary)
+                                            .hover(|s| s.bg(p.card_hover))
                                             .on_click(cx.listener(move |this, _, _w, cx| {
                                                 this.state.set_char_all_marks(
                                                     sel_cid,
@@ -744,69 +849,97 @@ impl AtlasApp {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
-                            .flex_row()
-                            .flex_wrap()
+                            .flex_col()
                             .gap(px(8.))
-                            .children(MarkKind::ALL_POST_IT.into_iter().map(|mk| {
-                                let eff = self.state.effective_mark(sel_cid, mk);
-                                let dirty = self.state.editor_patch.marks.contains_key(&(sel_cid, mk));
-                                let (fg, bg) = p.mark_colors(eff);
-                                let status_txt = match eff {
-                                    MarkCompletion::Hard => "困难红标",
-                                    MarkCompletion::Normal => "普通",
-                                    MarkCompletion::NotBeaten => "未通关",
-                                };
+                            .children(MarkKind::ALL_POST_IT.chunks(4).map(|row_marks| {
                                 div()
-                                    .id(SharedString::from(format!("ed-mk-{sel_cid}-{mk:?}")))
-                                    .w(px(148.))
-                                    .cursor_pointer()
-                                    .p(px(10.))
-                                    .rounded(px(12.))
-                                    .bg(bg)
-                                    .border_1()
-                                    .border_color(if dirty { p.accent } else { p.border })
-                                    .hover(|s| s.border_color(p.accent))
-                                    .on_click(cx.listener(move |this, _, _w, cx| {
-                                        this.state.cycle_draft_mark(sel_cid, mk);
-                                        cx.notify();
-                                    }))
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_row()
-                                    .items_center()
+                                    .items_stretch()
                                     .gap(px(8.))
-                                    .when_some(self.state.boss_icon_path_for(mk).cloned(), |el, path| {
-                                        el.child(
-                                            img(path)
-                                                .w(px(28.))
-                                                .h(px(28.))
-                                                .object_fit(ObjectFit::Contain),
-                                        )
-                                    })
-                                    .child(
+                                    .children(row_marks.iter().copied().map(|mk| {
+                                        let eff = self.state.effective_mark(sel_cid, mk);
+                                        let dirty = self
+                                            .state
+                                            .editor_patch
+                                            .marks
+                                            .contains_key(&(sel_cid, mk));
+                                        let (fg, bg) = p.mark_colors(eff);
+                                        let pill_border = match eff {
+                                            MarkCompletion::NotBeaten => p.border,
+                                            _ => fg,
+                                        };
+                                        let status_txt = match eff {
+                                            MarkCompletion::Hard => "困难红标",
+                                            MarkCompletion::Normal => "普通",
+                                            MarkCompletion::NotBeaten => "未通关",
+                                        };
                                         div()
+                                            .id(SharedString::from(format!(
+                                                "ed-mk-{sel_cid}-{mk:?}"
+                                            )))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .cursor_pointer()
+                                            .p(px(11.))
+                                            .rounded(px(12.))
+                                            .bg(bg)
+                                            .border_1()
+                                            .border_color(if dirty { p.accent } else { p.border })
+                                            .hover(|s| s.border_color(p.accent))
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                this.state.cycle_draft_mark(sel_cid, mk);
+                                                cx.notify();
+                                            }))
                                             .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(p.text)
-                                                    .child(mark_short_zh(mk)),
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(9.))
+                                            .when_some(
+                                                self.state.boss_icon_path_for(mk).cloned(),
+                                                |el, path| {
+                                                    el.child(
+                                                        img(path)
+                                                            .w(px(28.))
+                                                            .h(px(28.))
+                                                            .flex_shrink_0()
+                                                            .object_fit(ObjectFit::Contain),
+                                                    )
+                                                },
                                             )
                                             .child(
                                                 div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(fg)
-                                                    .child(if dirty {
-                                                        format!("{status_txt} *")
-                                                    } else {
-                                                        status_txt.to_string()
-                                                    }),
-                                            ),
-                                    )
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .items_start()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(p.text)
+                                                            .truncate()
+                                                            .child(mark_short_zh(mk)),
+                                                    )
+                                                    .child(motion::vektor_status_pill(
+                                                        if dirty {
+                                                            format!("{status_txt} *")
+                                                        } else {
+                                                            status_txt.to_string()
+                                                        },
+                                                        fg,
+                                                        p.card,
+                                                        pill_border,
+                                                    )),
+                                            )
+                                    }))
                             })),
                     ),
             )
@@ -849,8 +982,10 @@ impl AtlasApp {
                           dirty: bool,
                           buttons: Vec<Stateful<Div>>| {
             div()
+                .relative()
                 .flex_1()
-                .min_w(px(270.))
+                .min_w_0()
+                .h_full()
                 .p(px(16.))
                 .rounded(px(14.))
                 .bg(p.card)
@@ -860,12 +995,19 @@ impl AtlasApp {
                 .flex()
                 .flex_col()
                 .gap(px(10.))
+                .child(motion::vektor_top_rim(
+                    0.0,
+                    if dirty { p.accent } else { p.comet_accent },
+                    14.0,
+                ))
                 .child(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.))
                         .child(
                             div()
                                 .text_sm()
@@ -873,10 +1015,11 @@ impl AtlasApp {
                                 .text_color(p.text)
                                 .child(title),
                         )
-                        .child(pill(
-                            &format!("原值 {orig_str}"),
+                        .child(motion::vektor_status_pill(
+                            format!("原值 {orig_str}"),
                             p.text_muted,
                             p.neutral_soft,
+                            p.border,
                         )),
                 )
                 .child(
@@ -889,6 +1032,8 @@ impl AtlasApp {
                 .child(div().text_xs().text_color(p.text_muted).child(note))
                 .child(
                     div()
+                        .mt_auto()
+                        .pt(px(2.))
                         .flex()
                         .flex_row()
                         .flex_wrap()
@@ -897,12 +1042,8 @@ impl AtlasApp {
                 )
         };
 
-        div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(px(12.))
-            .child(card_shell(
+        let cards = [
+            card_shell(
                 "商店捐款机（0–999）",
                 "最高限制 999 防止进游戏投币满 1000 炸机清零。",
                 orig.shop_donation_coins.to_string(),
@@ -929,8 +1070,8 @@ impl AtlasApp {
                         a.state.set_draft_shop_donation(999);
                     }),
                 ],
-            ))
-            .child(card_shell(
+            ),
+            card_shell(
                 "贪婪捐款机（0–1000）",
                 "设 999 进贪婪再投 1 枚稳触解锁店主，或直接设 1000。",
                 orig.greed_donation_coins.to_string(),
@@ -952,8 +1093,8 @@ impl AtlasApp {
                         a.state.set_draft_greed_donation(1000);
                     }),
                 ],
-            ))
-            .child(card_shell(
+            ),
+            card_shell(
                 "伊甸代币（Eden Tokens）",
                 "用于开局游玩表伊甸与堕化伊甸。",
                 orig.eden_tokens.to_string(),
@@ -976,8 +1117,8 @@ impl AtlasApp {
                         a.state.set_draft_eden_tokens(999);
                     }),
                 ],
-            ))
-            .child(card_shell(
+            ),
+            card_shell(
                 "当前连胜 / 最高连胜",
                 "支持修复误退导致的负连胜或微调连胜计数。",
                 format!("{} / {}", orig.win_streak, orig.best_streak),
@@ -1002,11 +1143,45 @@ impl AtlasApp {
                         a.state.set_draft_best_streak(best);
                     }),
                 ],
-            ))
+            ),
+        ];
+
+        let [c0, c1, c2, c3] = cards;
+
+        // 严格 2×2 等宽等高网格，彻底消除 3+1 孤立行
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(12.))
+                    .child(c0)
+                    .child(c1),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(12.))
+                    .child(c2)
+                    .child(c3),
+            )
     }
 
     fn render_editor_challenges(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .relative()
             .p(px(14.))
             .rounded(px(14.))
             .bg(p.card)
@@ -1016,12 +1191,15 @@ impl AtlasApp {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
                             .text_sm()
@@ -1037,6 +1215,8 @@ impl AtlasApp {
                             .py(px(5.))
                             .rounded(px(999.))
                             .bg(p.success_soft)
+                            .border_1()
+                            .border_color(p.success)
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.success)
@@ -1053,57 +1233,71 @@ impl AtlasApp {
             )
             .child(
                 div()
+                    .w_full()
                     .flex()
-                    .flex_row()
-                    .flex_wrap()
+                    .flex_col()
                     .gap(px(8.))
-                    .children(CHALLENGES.iter().map(|ch| {
-                        let cid = ch.id;
-                        let done = self.state.effective_challenge_completed(cid);
-                        let dirty = self.state.editor_patch.completed_challenges.contains_key(&cid);
+                    .children(CHALLENGES.chunks(3).map(|chunk| {
+                        let fillers = 3usize.saturating_sub(chunk.len());
                         div()
-                            .id(SharedString::from(format!("ed-ch-{cid}")))
-                            .w(px(210.))
-                            .cursor_pointer()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(10.))
-                            .bg(if done { p.success_soft } else { p.card_alt })
-                            .border_1()
-                            .border_color(if dirty {
-                                p.accent
-                            } else if done {
-                                p.success
-                            } else {
-                                p.border
-                            })
-                            .hover(|s| s.border_color(p.accent))
-                            .on_click(cx.listener(move |this, _, _w, cx| {
-                                this.state.toggle_draft_challenge(cid);
-                                cx.notify();
-                            }))
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
+                            .items_stretch()
+                            .gap(px(8.))
+                            .children(chunk.iter().map(|ch| {
+                                let cid = ch.id;
+                                let done = self.state.effective_challenge_completed(cid);
+                                let dirty =
+                                    self.state.editor_patch.completed_challenges.contains_key(&cid);
                                 div()
+                                    .id(SharedString::from(format!("ed-ch-{cid}")))
                                     .flex_1()
                                     .min_w_0()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .child(format!("#{cid:02} {}", ch.name_zh)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if done { p.success } else { p.text_muted })
-                                    .child(if done { "✓" } else { "○" }),
-                            )
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(10.))
+                                    .bg(if done { p.success_soft } else { p.card_alt })
+                                    .border_1()
+                                    .border_color(if dirty {
+                                        p.accent
+                                    } else if done {
+                                        p.success
+                                    } else {
+                                        p.border
+                                    })
+                                    .hover(|s| s.border_color(p.accent))
+                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                        this.state.toggle_draft_challenge(cid);
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(format!("#{cid:02} {}", ch.name_zh)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if done { p.success } else { p.text_muted })
+                                            .child(if done { "✓" } else { "○" }),
+                                    )
+                            }))
+                            .children((0..fillers).map(|_| div().flex_1().min_w_0()))
                     })),
             )
     }
@@ -1123,13 +1317,14 @@ impl AtlasApp {
             })
             .cloned()
             .collect();
-        let per_page = 40usize;
+        let per_page = 39usize;
         let total_pages = filtered.len().div_ceil(per_page).max(1);
         let page = self.state.editor_item_page.min(total_pages - 1);
         self.state.editor_item_page = page;
         let slice = &filtered[page * per_page..((page + 1) * per_page).min(filtered.len())];
 
         div()
+            .relative()
             .p(px(14.))
             .rounded(px(14.))
             .bg(p.card)
@@ -1139,6 +1334,7 @@ impl AtlasApp {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
             .child(
                 div()
                     .flex()
@@ -1206,62 +1402,85 @@ impl AtlasApp {
             )
             .child(
                 div()
+                    .w_full()
                     .flex()
-                    .flex_row()
-                    .flex_wrap()
+                    .flex_col()
                     .gap(px(6.))
-                    .children(slice.iter().map(|item| {
-                        let iid = item.id;
-                        let collected = self.state.effective_item_collected(iid);
-                        let dirty = self.state.editor_patch.collected_items.contains_key(&iid);
+                    .children(slice.chunks(3).map(|chunk| {
+                        let fillers = 3usize.saturating_sub(chunk.len());
                         div()
-                            .id(SharedString::from(format!("ed-it-{iid}")))
-                            .w(px(192.))
-                            .cursor_pointer()
-                            .px(px(9.))
-                            .py(px(7.))
-                            .rounded(px(10.))
-                            .bg(if collected { p.success_soft } else { p.card_alt })
-                            .border_1()
-                            .border_color(if dirty {
-                                p.accent
-                            } else if collected {
-                                p.success
-                            } else {
-                                p.border
-                            })
-                            .on_click(cx.listener(move |this, _, _w, cx| {
-                                this.state.toggle_draft_item_collected(iid);
-                                cx.notify();
-                            }))
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
-                            .items_center()
+                            .items_stretch()
                             .gap(px(6.))
-                            .when_some(self.state.icon_path_for(iid).cloned(), |el, path| {
-                                el.child(
-                                    img(path)
-                                        .w(px(22.))
-                                        .h(px(22.))
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                            })
-                            .child(
+                            .children(chunk.iter().map(|item| {
+                                let iid = item.id;
+                                let collected = self.state.effective_item_collected(iid);
+                                let dirty =
+                                    self.state.editor_patch.collected_items.contains_key(&iid);
                                 div()
+                                    .id(SharedString::from(format!("ed-it-{iid}")))
                                     .flex_1()
                                     .min_w_0()
-                                    .text_xs()
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .child(format!("C{iid} {}", item.name_zh)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if collected { p.success } else { p.text_muted })
-                                    .child(if collected { "✓" } else { "○" }),
-                            )
+                                    .cursor_pointer()
+                                    .px(px(9.))
+                                    .py(px(7.))
+                                    .rounded(px(10.))
+                                    .bg(if collected { p.success_soft } else { p.card_alt })
+                                    .border_1()
+                                    .border_color(if dirty {
+                                        p.accent
+                                    } else if collected {
+                                        p.success
+                                    } else {
+                                        p.border
+                                    })
+                                    .hover(|s| s.border_color(p.accent))
+                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                        this.state.toggle_draft_item_collected(iid);
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when_some(
+                                        self.state.icon_path_for(iid).cloned(),
+                                        |el, path| {
+                                            el.child(
+                                                img(path)
+                                                    .w(px(22.))
+                                                    .h(px(22.))
+                                                    .flex_shrink_0()
+                                                    .object_fit(ObjectFit::Contain),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(format!("C{iid} {}", item.name_zh)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if collected {
+                                                p.success
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .child(if collected { "✓" } else { "○" }),
+                                    )
+                            }))
+                            .children((0..fillers).map(|_| div().flex_1().min_w_0()))
                     })),
             )
     }
@@ -1296,6 +1515,7 @@ impl AtlasApp {
         let slice = &filtered[page * per_page..((page + 1) * per_page).min(filtered.len())];
 
         div()
+            .relative()
             .p(px(14.))
             .rounded(px(14.))
             .bg(p.card)
@@ -1305,6 +1525,7 @@ impl AtlasApp {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
             .child(
                 div()
                     .flex()
@@ -1372,55 +1593,73 @@ impl AtlasApp {
             )
             .child(
                 div()
+                    .w_full()
                     .flex()
-                    .flex_row()
-                    .flex_wrap()
+                    .flex_col()
                     .gap(px(6.))
-                    .children(slice.iter().map(|ach| {
-                        let aid = ach.id;
-                        let unlocked = self.state.effective_achievement(aid);
-                        let dirty = self.state.editor_patch.achievements.contains_key(&aid);
+                    .children(slice.chunks(2).map(|chunk| {
+                        let fillers = 2usize.saturating_sub(chunk.len());
                         div()
-                            .id(SharedString::from(format!("ed-ach-{aid}")))
-                            .w(px(240.))
-                            .cursor_pointer()
-                            .px(px(10.))
-                            .py(px(7.))
-                            .rounded(px(10.))
-                            .bg(if unlocked { p.success_soft } else { p.card_alt })
-                            .border_1()
-                            .border_color(if dirty {
-                                p.accent
-                            } else if unlocked {
-                                p.success
-                            } else {
-                                p.border
-                            })
-                            .on_click(cx.listener(move |this, _, _w, cx| {
-                                this.state.toggle_draft_achievement(aid);
-                                cx.notify();
-                            }))
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
-                            .items_center()
-                            .justify_between()
+                            .items_stretch()
                             .gap(px(6.))
-                            .child(
+                            .children(chunk.iter().map(|ach| {
+                                let aid = ach.id;
+                                let unlocked = self.state.effective_achievement(aid);
+                                let dirty = self.state.editor_patch.achievements.contains_key(&aid);
                                 div()
+                                    .id(SharedString::from(format!("ed-ach-{aid}")))
                                     .flex_1()
                                     .min_w_0()
-                                    .text_xs()
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .child(format!("#{aid} {}", ach.name_zh)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if unlocked { p.success } else { p.text_muted })
-                                    .child(if unlocked { "✓" } else { "○" }),
-                            )
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .rounded(px(10.))
+                                    .bg(if unlocked { p.success_soft } else { p.card_alt })
+                                    .border_1()
+                                    .border_color(if dirty {
+                                        p.accent
+                                    } else if unlocked {
+                                        p.success
+                                    } else {
+                                        p.border
+                                    })
+                                    .hover(|s| s.border_color(p.accent))
+                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                        this.state.toggle_draft_achievement(aid);
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(format!("#{aid} {}", ach.name_zh)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if unlocked {
+                                                p.success
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .child(if unlocked { "✓" } else { "○" }),
+                                    )
+                            }))
+                            .children((0..fillers).map(|_| div().flex_1().min_w_0()))
                     })),
             )
     }
@@ -1441,6 +1680,7 @@ impl AtlasApp {
             // 顶部快捷动作：手动快照 + 槽位克隆
             .child(
                 div()
+                    .relative()
                     .p(px(16.))
                     .rounded(px(16.))
                     .bg(p.card)
@@ -1453,6 +1693,7 @@ impl AtlasApp {
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
                     .child(
                         div()
                             .flex()
@@ -1553,6 +1794,7 @@ impl AtlasApp {
             // 历史备份清单
             .child(
                 div()
+                    .relative()
                     .p(px(16.))
                     .rounded(px(16.))
                     .bg(p.card)
@@ -1562,12 +1804,27 @@ impl AtlasApp {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text)
-                            .child(format!("历史备份列表（共 {} 份）", backups.len())),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child("历史备份列表"),
+                            )
+                            .child(motion::vektor_status_pill(
+                                format!("共 {} 份", backups.len()),
+                                p.info,
+                                p.info_soft,
+                                p.info,
+                            )),
                     )
                     .when(backups.is_empty(), |el| {
                         el.child(
@@ -1608,7 +1865,12 @@ impl AtlasApp {
                                             .flex_wrap()
                                             .items_center()
                                             .gap(px(6.))
-                                            .child(pill(&bk.created_label, p.info, p.info_soft))
+                                            .child(motion::vektor_status_pill(
+                                                bk.created_label,
+                                                p.info,
+                                                p.info_soft,
+                                                p.info,
+                                            ))
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -1708,6 +1970,7 @@ impl AtlasApp {
             // 选择对比存档栏
             .child(
                 div()
+                    .relative()
                     .p(px(16.))
                     .rounded(px(16.))
                     .bg(p.card)
@@ -1717,6 +1980,7 @@ impl AtlasApp {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
                     .child(
                         div()
                             .flex()
@@ -1809,7 +2073,7 @@ impl AtlasApp {
                 let pk_metric = |title: &'static str, lv: String, rv: String, l_win: bool, r_win: bool| {
                     div()
                         .flex_1()
-                        .min_w(px(170.))
+                        .min_w_0()
                         .p(px(12.))
                         .rounded(px(12.))
                         .bg(p.card_alt)
@@ -1818,13 +2082,20 @@ impl AtlasApp {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(div().text_xs().text_color(p.text_muted).child(title))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .truncate()
+                                .child(title),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(6.))
                                 .child(
                                     div()
                                         .text_base()
@@ -1843,13 +2114,60 @@ impl AtlasApp {
                         )
                 };
 
+                let pk_tiles = [
+                    pk_metric(
+                        "Dead God 综合进度",
+                        format!("{:.1}%", report.left_dead_god_pct),
+                        format!("{:.1}%", report.right_dead_god_pct),
+                        report.left_dead_god_pct > report.right_dead_god_pct,
+                        report.right_dead_god_pct > report.left_dead_god_pct,
+                    ),
+                    pk_metric(
+                        "已解锁成就",
+                        format!("{}", report.left_achievements),
+                        format!("{}", report.right_achievements),
+                        report.left_achievements > report.right_achievements,
+                        report.right_achievements > report.left_achievements,
+                    ),
+                    pk_metric(
+                        "图鉴已收集",
+                        format!("{}", report.left_collected),
+                        format!("{}", report.right_collected),
+                        report.left_collected > report.right_collected,
+                        report.right_collected > report.left_collected,
+                    ),
+                    pk_metric(
+                        "困难红标数",
+                        format!("{}", report.left_hard_marks),
+                        format!("{}", report.right_hard_marks),
+                        report.left_hard_marks > report.right_hard_marks,
+                        report.right_hard_marks > report.left_hard_marks,
+                    ),
+                    pk_metric(
+                        "Q4 道具已解锁",
+                        format!("{}", report.left_q4_unlocked),
+                        format!("{}", report.right_q4_unlocked),
+                        report.left_q4_unlocked > report.right_q4_unlocked,
+                        report.right_q4_unlocked > report.left_q4_unlocked,
+                    ),
+                    pk_metric(
+                        "45 项挑战",
+                        format!("{}", report.left_challenges),
+                        format!("{}", report.right_challenges),
+                        report.left_challenges > report.right_challenges,
+                        report.right_challenges > report.left_challenges,
+                    ),
+                ];
+                let [m0, m1, m2, m3, m4, m5] = pk_tiles;
+
                 let item_chip_box = |title: String,
                                      accent: Rgba,
                                      items: Vec<isaac_atlas_core::CompareItemBrief>,
                                      tag: &'static str| {
                     div()
+                        .relative()
                         .flex_1()
-                        .min_w(px(260.))
+                        .min_w(px(240.))
                         .p(px(14.))
                         .rounded(px(14.))
                         .bg(p.card)
@@ -1859,6 +2177,7 @@ impl AtlasApp {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
+                        .child(motion::vektor_top_rim(0.0, accent, 14.0))
                         .child(
                             div()
                                 .text_sm()
@@ -1874,61 +2193,64 @@ impl AtlasApp {
                                     .child("无差异项"),
                             )
                         })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .children(items.into_iter().take(18).map(|it| {
-                                    let iid = it.id;
-                                    let (qfg, qbg) = p.quality_colors(it.quality);
-                                    div()
-                                        .id(SharedString::from(format!("cmp-{tag}-{iid}")))
-                                        .cursor_pointer()
-                                        .px(px(8.))
-                                        .py(px(4.))
-                                        .rounded(px(8.))
-                                        .bg(p.card_alt)
-                                        .border_1()
-                                        .border_color(p.border)
-                                        .hover(|s| s.border_color(p.accent))
-                                        .on_click(cx.listener(move |this, _, _w, cx| {
-                                            this.state.selected_item_id = Some(iid);
-                                            cx.notify();
-                                        }))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .when_some(
-                                            self.state.icon_path_for(iid).cloned(),
-                                            |row, path| {
-                                                row.child(
-                                                    img(path)
-                                                        .w(px(20.))
-                                                        .h(px(20.))
-                                                        .object_fit(ObjectFit::Contain),
-                                                )
-                                            },
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.text)
-                                                .child(it.name_zh),
-                                        )
-                                        .child(pill(
-                                            Palette::quality_label(it.quality),
-                                            qfg,
-                                            qbg,
-                                        ))
-                                })),
-                        )
+                        .when(!items.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .children(items.into_iter().take(18).map(|it| {
+                                        let iid = it.id;
+                                        let (qfg, qbg) = p.quality_colors(it.quality);
+                                        div()
+                                            .id(SharedString::from(format!("cmp-{tag}-{iid}")))
+                                            .cursor_pointer()
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .rounded(px(8.))
+                                            .bg(p.card_alt)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .hover(|s| s.border_color(p.accent))
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                this.state.selected_item_id = Some(iid);
+                                                cx.notify();
+                                            }))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .when_some(
+                                                self.state.icon_path_for(iid).cloned(),
+                                                |row, path| {
+                                                    row.child(
+                                                        img(path)
+                                                            .w(px(20.))
+                                                            .h(px(20.))
+                                                            .object_fit(ObjectFit::Contain),
+                                                    )
+                                                },
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text)
+                                                    .child(it.name_zh),
+                                            )
+                                            .child(pill(
+                                                Palette::quality_label(it.quality),
+                                                qfg,
+                                                qbg,
+                                            ))
+                                    })),
+                            )
+                        })
                 };
 
                 el.child(
                     div()
+                        .relative()
                         .p(px(16.))
                         .rounded(px(16.))
                         .bg(p.card)
@@ -1938,13 +2260,21 @@ impl AtlasApp {
                         .flex()
                         .flex_col()
                         .gap(px(12.))
+                        .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
-                                .child(pill(&format!("左：{}", report.left_label), p.success, p.success_soft))
+                                .gap(px(8.))
+                                .child(motion::vektor_status_pill(
+                                    format!("左：{}", report.left_label),
+                                    p.success,
+                                    p.success_soft,
+                                    p.success,
+                                ))
                                 .child(
                                     div()
                                         .text_sm()
@@ -1952,63 +2282,54 @@ impl AtlasApp {
                                         .text_color(p.text)
                                         .child("双档全维度 PK 记分板"),
                                 )
-                                .child(pill(&format!("右：{}", report.right_label), p.info, p.info_soft)),
+                                .child(motion::vektor_status_pill(
+                                    format!("右：{}", report.right_label),
+                                    p.info,
+                                    p.info_soft,
+                                    p.info,
+                                )),
                         )
+                        // 严格 3×2 等宽网格，彻底消除 5+1 孤立拉宽
                         .child(
                             div()
+                                .w_full()
                                 .flex()
-                                .flex_row()
-                                .flex_wrap()
+                                .flex_col()
                                 .gap(px(8.))
-                                .child(pk_metric(
-                                    "Dead God 综合进度",
-                                    format!("{:.1}%", report.left_dead_god_pct),
-                                    format!("{:.1}%", report.right_dead_god_pct),
-                                    report.left_dead_god_pct > report.right_dead_god_pct,
-                                    report.right_dead_god_pct > report.left_dead_god_pct,
-                                ))
-                                .child(pk_metric(
-                                    "已解锁成就",
-                                    format!("{}", report.left_achievements),
-                                    format!("{}", report.right_achievements),
-                                    report.left_achievements > report.right_achievements,
-                                    report.right_achievements > report.left_achievements,
-                                ))
-                                .child(pk_metric(
-                                    "图鉴已收集",
-                                    format!("{}", report.left_collected),
-                                    format!("{}", report.right_collected),
-                                    report.left_collected > report.right_collected,
-                                    report.right_collected > report.left_collected,
-                                ))
-                                .child(pk_metric(
-                                    "困难红标数",
-                                    format!("{}", report.left_hard_marks),
-                                    format!("{}", report.right_hard_marks),
-                                    report.left_hard_marks > report.right_hard_marks,
-                                    report.right_hard_marks > report.left_hard_marks,
-                                ))
-                                .child(pk_metric(
-                                    "Q4 道具已解锁",
-                                    format!("{}", report.left_q4_unlocked),
-                                    format!("{}", report.right_q4_unlocked),
-                                    report.left_q4_unlocked > report.right_q4_unlocked,
-                                    report.right_q4_unlocked > report.left_q4_unlocked,
-                                ))
-                                .child(pk_metric(
-                                    "45 项挑战",
-                                    format!("{}", report.left_challenges),
-                                    format!("{}", report.right_challenges),
-                                    report.left_challenges > report.right_challenges,
-                                    report.right_challenges > report.left_challenges,
-                                )),
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_stretch()
+                                        .gap(px(8.))
+                                        .child(m0)
+                                        .child(m1)
+                                        .child(m2),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_stretch()
+                                        .gap(px(8.))
+                                        .child(m3)
+                                        .child(m4)
+                                        .child(m5),
+                                ),
                         ),
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .flex_wrap()
+                        .items_start()
                         .gap(px(12.))
                         .child(item_chip_box(
                             format!("仅左方已解锁 Q3/Q4 ({})", report.left_only_high_items.len()),
@@ -2029,9 +2350,10 @@ impl AtlasApp {
                             "bm",
                         )),
                 )
-                // 34 名角色困难红标对比表
+                // 34 名角色困难红标对比表（严格 3 列等宽网格，末行补齐隐形占位）
                 .child(
                     div()
+                        .relative()
                         .p(px(16.))
                         .rounded(px(16.))
                         .bg(p.card)
@@ -2041,6 +2363,7 @@ impl AtlasApp {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
+                        .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
                         .child(
                             div()
                                 .text_sm()
@@ -2050,81 +2373,113 @@ impl AtlasApp {
                         )
                         .child(
                             div()
+                                .w_full()
                                 .flex()
-                                .flex_row()
-                                .flex_wrap()
+                                .flex_col()
                                 .gap(px(6.))
-                                .children(report.character_rows.into_iter().map(|row| {
+                                .children(report.character_rows.chunks(3).map(|chunk| {
+                                    let fillers = 3usize.saturating_sub(chunk.len());
                                     div()
-                                        .w(px(195.))
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded(px(10.))
-                                        .bg(p.card_alt)
-                                        .border_1()
-                                        .border_color(p.border)
+                                        .w_full()
+                                        .min_w_0()
                                         .flex()
                                         .flex_row()
-                                        .items_center()
-                                        .justify_between()
+                                        .items_stretch()
                                         .gap(px(6.))
-                                        .child(
+                                        .children(chunk.iter().map(|row| {
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .px(px(10.))
+                                                .py(px(6.))
+                                                .rounded(px(10.))
+                                                .bg(p.card_alt)
+                                                .border_1()
+                                                .border_color(p.border)
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap(px(5.))
-                                                .min_w_0()
-                                                .child(
-                                                    if let Some(path) = self
-                                                        .state
-                                                        .char_icon_path_for(row.character_id)
-                                                        .cloned()
-                                                    {
-                                                        img(path)
-                                                            .w(px(20.))
-                                                            .h(px(20.))
-                                                            .object_fit(ObjectFit::Contain)
-                                                            .into_any_element()
-                                                    } else {
-                                                        div()
-                                                            .w(px(20.))
-                                                            .h(px(20.))
-                                                            .rounded(px(4.))
-                                                            .bg(p.card)
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .text_xs()
-                                                            .text_color(p.text_muted)
-                                                            .child(short_name_glyph(&row.name_zh))
-                                                            .into_any_element()
-                                                    },
-                                                )
+                                                .justify_between()
+                                                .gap(px(6.))
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .text_color(p.text)
-                                                        .truncate()
-                                                        .child(row.name_zh),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(if row.left_hard > row.right_hard {
-                                                    p.success
-                                                } else if row.right_hard > row.left_hard {
-                                                    p.info
-                                                } else {
-                                                    p.text_muted
-                                                })
-                                                .child(format!(
-                                                    "{} : {}",
-                                                    row.left_hard, row.right_hard
-                                                )),
-                                        )
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(5.))
+                                                        .child(
+                                                            if let Some(path) = self
+                                                                .state
+                                                                .char_icon_path_for(
+                                                                    row.character_id,
+                                                                )
+                                                                .cloned()
+                                                            {
+                                                                img(path)
+                                                                    .w(px(20.))
+                                                                    .h(px(20.))
+                                                                    .flex_shrink_0()
+                                                                    .object_fit(ObjectFit::Contain)
+                                                                    .into_any_element()
+                                                            } else {
+                                                                div()
+                                                                    .w(px(20.))
+                                                                    .h(px(20.))
+                                                                    .flex_shrink_0()
+                                                                    .rounded(px(4.))
+                                                                    .bg(p.card)
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_xs()
+                                                                    .text_color(p.text_muted)
+                                                                    .child(short_name_glyph(
+                                                                        &row.name_zh,
+                                                                    ))
+                                                                    .into_any_element()
+                                                            },
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .text_color(p.text)
+                                                                .truncate()
+                                                                .child(row.name_zh.clone()),
+                                                        ),
+                                                )
+                                                .child(motion::vektor_status_pill(
+                                                    format!(
+                                                        "{} : {}",
+                                                        row.left_hard, row.right_hard
+                                                    ),
+                                                    if row.left_hard > row.right_hard {
+                                                        p.success
+                                                    } else if row.right_hard > row.left_hard {
+                                                        p.info
+                                                    } else {
+                                                        p.text_muted
+                                                    },
+                                                    if row.left_hard > row.right_hard {
+                                                        p.success_soft
+                                                    } else if row.right_hard > row.left_hard {
+                                                        p.info_soft
+                                                    } else {
+                                                        p.card
+                                                    },
+                                                    if row.left_hard > row.right_hard {
+                                                        p.success
+                                                    } else if row.right_hard > row.left_hard {
+                                                        p.info
+                                                    } else {
+                                                        p.border
+                                                    },
+                                                ))
+                                        }))
+                                        .children((0..fillers).map(|_| div().flex_1().min_w_0()))
                                 })),
                         ),
                 )

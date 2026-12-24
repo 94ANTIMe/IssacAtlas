@@ -9,8 +9,10 @@ pub mod farming;
 pub mod goal_wizard;
 pub mod local_assets;
 pub mod log_radar;
+pub mod mod_bridge;
 pub mod model;
 pub mod preferences;
+pub mod run_history;
 pub mod save_diff;
 pub mod save_editor;
 pub mod save_parser;
@@ -47,14 +49,29 @@ pub use goal_wizard::{
     GoalRef, GoalSearchHit,
 };
 pub use log_radar::{
-    default_isaac_log_path, floor_name_zh, map_player_subtype_to_character_id,
-    parse_isaac_log_text, room_type_name_zh, LiveRadarTracker, LiveRunState,
+    default_isaac_log_path, extract_lua_run_records_from_log, floor_name_zh,
+    map_player_subtype_to_character_id, parse_isaac_log_text, room_type_name_zh, LiveRadarTracker,
+    LiveRunState, LOG_TAIL_MAX_BYTES,
+};
+pub use mod_bridge::{
+    collect_mod_saved_runs, collect_mod_saved_runs_from_dirs, detect_isaac_game_dir,
+    escape_lua_string, find_isaac_game_dir_in_libraries, inspect_mod_environment,
+    inspect_mod_environment_for_game_dir, install_or_update_hud_mod, parse_library_folders_vdf,
+    sync_save_snapshot_to_mod, uninstall_hud_mod, ModEnvironmentStatus, HUD_MOD_FOLDER_NAME,
+    HUD_SYNC_LUA_FILENAME,
 };
 pub use model::{
     Catalog, GameVersion, ItemState, MarkKind, RouteStrategy, SaveSource, UnlockableCategory,
     UnlockableDef, VerificationStatus,
 };
 pub use preferences::AppPreferences;
+pub use run_history::{
+    boss_name_zh, curse_mask_to_zh, difficulty_name_zh, format_unix_yyyy_mm_dd_hh_mm,
+    is_major_mark_boss, load_run_history, merge_run_records, parse_lua_mod_save_payload,
+    parse_lua_run_json, save_run_history, summarize_run_history, RunBossKill, RunFloorVisit,
+    RunHistoryStore, RunHistorySummary, RunItemEntry, RunOutcome, RunRecord, RunStatsSnapshot,
+    RunTrinketEntry, MAX_RUN_HISTORY_RECORDS,
+};
 pub use save_diff::{
     append_timeline_entry, compare_reports, diff_snapshots, load_timeline, CharacterCompareRow,
     CompareItemBrief, ProgressTimelineEntry, RunRecapDiff, SaveComparisonReport,

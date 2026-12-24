@@ -1,15 +1,33 @@
 //! 《以撒的结合：忏悔+》只读 `log.txt` 局内实时雷达解析器（零 Mod、零注入、100% 联机与成就安全）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::analyzer::AnalysisReport;
 use crate::model::{Catalog, MarkKind};
+use crate::run_history::{merge_run_records, parse_lua_run_json, RunRecord};
 use crate::save_parser::MarkCompletion;
+
+/// 日志尾部读取上限（256 KB），避免长时间游戏后整文件读取产生卡顿。
+pub const LOG_TAIL_MAX_BYTES: u64 = 262_144;
+
+/// 高效读取文件尾部最多 `max_bytes` 字节：文件较大时直接 `SeekFrom::End`，不读取前半段。
+fn read_tail_bytes(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let to_read = len.min(max_bytes) as usize;
+    if len > max_bytes {
+        file.seek(SeekFrom::End(-(max_bytes as i64)))?;
+    }
+    let mut buf = Vec::with_capacity(to_read);
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
 
 /// 局内实时雷达快照状态（由 `log.txt` 只读解析 + 当前存档分析交叉计算得到）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -198,6 +216,13 @@ pub fn parse_isaac_log_text(
         ..Default::default()
     };
     let mut picked_set: HashSet<u32> = HashSet::new();
+    let char_name_by_id: HashMap<u32, &str> = catalog
+        .characters
+        .iter()
+        .map(|c| (c.id, c.name_zh.as_str()))
+        .collect();
+    let catalog_item_by_id: HashMap<u32, &crate::model::ItemDef> =
+        catalog.items.iter().map(|it| (it.id, it)).collect();
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -244,13 +269,9 @@ pub fn parse_isaac_log_text(
             {
                 state.player_subtype = Some(sub);
                 state.character_id = map_player_subtype_to_character_id(sub);
-                state.character_name_zh = state.character_id.and_then(|cid| {
-                    catalog
-                        .characters
-                        .iter()
-                        .find(|c| c.id == cid)
-                        .map(|c| c.name_zh.clone())
-                });
+                state.character_name_zh = state
+                    .character_id
+                    .and_then(|cid| char_name_by_id.get(&cid).map(|s| (*s).to_string()));
             }
             continue;
         }
@@ -310,15 +331,16 @@ pub fn parse_isaac_log_text(
         }
     }
 
-    // 交叉比对存档分析报告：识别本局新点亮图鉴 & 当前角色剩余未拿红标
+    // 交叉比对存档分析报告（O(1) 哈希表查找）：识别本局新点亮图鉴 & 当前角色剩余未拿红标
     if let Some(rep) = report {
+        let item_collected_by_id: HashMap<u32, bool> =
+            rep.items.iter().map(|it| (it.id, it.collected)).collect();
         for &iid in &state.picked_collectibles {
-            if rep
-                .items
-                .iter()
-                .find(|it| it.id == iid)
-                .is_some_and(|it| !it.collected)
-            {
+            let uncollected = match item_collected_by_id.get(&iid) {
+                Some(&collected) => !collected,
+                None => catalog_item_by_id.contains_key(&iid),
+            };
+            if uncollected {
                 state.newly_collected_in_run.push(iid);
             }
         }
@@ -340,6 +362,29 @@ pub fn parse_isaac_log_text(
     }
 
     state
+}
+
+/// 从 `log.txt` 文本中提取 Lua Mod 输出的单行战绩记录（`[INFO] - Lua Debug: ISAAC_ATLAS_RUN:{...}`）。
+pub fn extract_lua_run_records_from_log(
+    log_text: &str,
+    catalog: &Catalog,
+    analysis: Option<&AnalysisReport>,
+) -> Vec<RunRecord> {
+    const MARKER: &str = "ISAAC_ATLAS_RUN:";
+    let mut out = Vec::new();
+    for line in log_text.lines() {
+        let Some(pos) = line.find(MARKER) else {
+            continue;
+        };
+        let json_part = line[pos + MARKER.len()..].trim();
+        if json_part.is_empty() {
+            continue;
+        }
+        if let Ok(record) = parse_lua_run_json(json_part, catalog, analysis) {
+            merge_run_records(&mut out, vec![record]);
+        }
+    }
+    out
 }
 
 /// 轻量化日志监听追踪器：仅当 `log.txt` 体积或修改时间变动时重新解析，零多余 IO。
@@ -400,14 +445,8 @@ impl LiveRadarTracker {
         if file_changed {
             self.last_mtime = mtime;
             self.last_len = len;
-            if let Ok(bytes) = fs::read(&path) {
-                // 仅解析尾部最多 256 KB，保证即使长时间连打也毫秒级完成
-                let slice = if bytes.len() > 262_144 {
-                    &bytes[bytes.len() - 262_144..]
-                } else {
-                    &bytes[..]
-                };
-                let text = String::from_utf8_lossy(slice);
+            if let Ok(bytes) = read_tail_bytes(&path, LOG_TAIL_MAX_BYTES) {
+                let text = String::from_utf8_lossy(&bytes);
                 let mut parsed = parse_isaac_log_text(&text, report, catalog);
                 parsed.log_path = Some(path);
                 if !game_running {
@@ -491,5 +530,46 @@ mod tests {
         assert_eq!(live.character_missing_hard_marks.len(), 12);
         assert!(live.needs_boss_rush);
         assert!(live.needs_hush);
+    }
+
+    #[test]
+    fn extracts_lua_run_records_from_log_debug_lines() {
+        let catalog = load_embedded_catalog().unwrap();
+        let spec = SyntheticSaveSpec::default();
+        let snap = parse_save_bytes(
+            &build_synthetic_save(&spec),
+            SaveSource::ExternalImported,
+            &ChecklistLayout::default(),
+        )
+        .unwrap();
+        let report = analyze_save(&snap, &catalog, GameVersion::RepentancePlus);
+
+        let log_sample = r#"
+[INFO] - RNG Start Seed: HHJR 04MM (910132372) [New, 1]
+[INFO] - Lua Debug: ISAAC_ATLAS_RUN:{"timestamp":1735099000,"seed":"HHJR 04MM","player_type":0,"difficulty":1,"outcome":"victory","ending":"母亲","duration_secs":1620,"items":[{"id":562,"stage":5,"stage_type":4,"elapsed_secs":600}]}
+[INFO] - Lua Debug: ISAAC_ATLAS_RUN:not_valid_json
+[INFO] - Lua Debug: ISAAC_ATLAS_RUN:{"timestamp":1735099000,"seed":"HHJR 04MM","player_type":0,"difficulty":1,"outcome":"victory","ending":"母亲","duration_secs":1620,"items":[{"id":562}]}
+"#;
+        let runs = extract_lua_run_records_from_log(log_sample, &catalog, Some(&report));
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].character_name_zh, "以撒");
+        assert_eq!(runs[0].items.len(), 1);
+        assert_eq!(runs[0].items[0].id, 562);
+        assert!(runs[0].items[0].first_time_collected);
+        assert_eq!(runs[0].items[0].floor_name, "陵墓 I");
+    }
+
+    #[test]
+    fn read_tail_bytes_seeks_end_for_large_log_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("log.txt");
+        let mut big = vec![b'A'; (LOG_TAIL_MAX_BYTES as usize) + 50_000];
+        let sentinel = b"\n[INFO] - RNG Start Seed: TAIL 9999 (1) [New, 1]\n";
+        big.extend_from_slice(sentinel);
+        fs::write(&log_path, &big).unwrap();
+
+        let tail = read_tail_bytes(&log_path, LOG_TAIL_MAX_BYTES).unwrap();
+        assert_eq!(tail.len(), LOG_TAIL_MAX_BYTES as usize);
+        assert!(String::from_utf8_lossy(&tail).contains("TAIL 9999"));
     }
 }

@@ -1,4 +1,4 @@
-//! 目标反查与解锁依赖向导视图（支持多目标持久化置顶并同步到迷你悬浮伴侣窗）。
+//! 目标反查与解锁依赖向导视图（支持多目标持久化置顶并同步至游戏内 Mod）。
 
 use gpui_kit::component::input::Input;
 use gpui_kit::{prelude::*, *};
@@ -6,7 +6,7 @@ use isaac_atlas_core::{resolve_goal_chain, search_goals, DependencyStepKind, Goa
 
 use crate::motion;
 use crate::style::Palette;
-use crate::ui::{mark_short_zh, pill, AtlasApp};
+use crate::ui::{mark_short_zh, AtlasApp};
 
 impl AtlasApp {
     pub(crate) fn render_goal_wizard_view(
@@ -53,6 +53,7 @@ impl AtlasApp {
             // 顶部反查搜索栏与快捷芯片
             .child(
                 div()
+                    .relative()
                     .p(px(16.))
                     .rounded(px(16.))
                     .bg(p.card)
@@ -62,6 +63,7 @@ impl AtlasApp {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
                     .child(
                         div()
                             .flex()
@@ -72,6 +74,8 @@ impl AtlasApp {
                             .gap(px(8.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(3.))
@@ -86,29 +90,27 @@ impl AtlasApp {
                                         div()
                                             .text_xs()
                                             .text_color(p.text_secondary)
-                                            .child("输入想拿的道具、掉落物、角色、挑战或成就（支持「里游魂 / 药丸 / 撒旦」别名），一键倒推前置链并置顶到悬浮窗。"),
+                                            .child("输入想拿的道具、掉落物、角色、挑战或成就（支持「里游魂 / 药丸 / 撒旦」别名），一键倒推前置链并置顶同步至游戏内 Mod。"),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id("gw-open-companion")
-                                    .cursor_pointer()
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .rounded(px(999.))
-                                    .bg(p.accent)
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.on_accent)
-                                    .hover(|s| s.bg(p.accent_hover))
-                                    .on_click(cx.listener(|this, _, _w, cx| {
-                                        this.open_companion_window(cx);
-                                    }))
-                                    .child(format!(
-                                        "打开悬浮窗追踪 ({} 个置顶)",
-                                        pinned_plans.len()
-                                    )),
-                            ),
+                            .child(motion::vektor_status_pill(
+                                format!("置顶追踪 {} 项 · Mod 同步", pinned_plans.len()),
+                                if pinned_plans.is_empty() {
+                                    p.text_muted
+                                } else {
+                                    p.accent
+                                },
+                                if pinned_plans.is_empty() {
+                                    p.neutral_soft
+                                } else {
+                                    p.accent_soft
+                                },
+                                if pinned_plans.is_empty() {
+                                    p.border
+                                } else {
+                                    p.accent
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -158,6 +160,7 @@ impl AtlasApp {
             .when(!pinned_plans.is_empty(), |el| {
                 el.child(
                     div()
+                        .relative()
                         .p(px(14.))
                         .rounded(px(14.))
                         .bg(p.card)
@@ -167,24 +170,33 @@ impl AtlasApp {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
+                        .child(motion::vektor_top_rim(0.0, p.accent, 14.0))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(8.))
                                 .child(
                                     div()
                                         .flex()
                                         .flex_row()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap(px(8.))
-                                        .child(pill("悬浮窗置顶队列", p.accent, p.accent_soft))
+                                        .child(motion::vektor_status_pill(
+                                            "置顶追踪队列",
+                                            p.accent,
+                                            p.accent_soft,
+                                            p.accent,
+                                        ))
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(p.text_secondary)
-                                                .child("悬浮窗将优先仅显示以下置顶目标的剩余缺口"),
+                                                .child("以下置顶目标会自动同步至游戏内 Mod，优先提示剩余缺口"),
                                         ),
                                 )
                                 .child(
@@ -274,16 +286,19 @@ impl AtlasApp {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .flex_wrap()
                     .items_start()
                     .gap(px(14.))
-                    // 左栏：候选目标列表
+                    // 左栏：候选目标列表（限高可滚动，彻底消除右侧底部大面积留白）
                     .child(
                         div()
+                            .relative()
                             .w(px(330.))
-                            .min_w(px(270.))
+                            .min_w(px(260.))
+                            .max_w_full()
                             .p(px(14.))
                             .rounded(px(16.))
                             .bg(p.card)
@@ -292,82 +307,119 @@ impl AtlasApp {
                             .shadow(p.card_shadows())
                             .flex()
                             .flex_col()
-                            .gap(px(7.))
+                            .gap(px(8.))
+                            .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text_muted)
-                                    .child(format!("匹配目标（显示前 {} 条）", hits.len())),
-                            )
-                            .children(hits.into_iter().map(|hit| {
-                                let is_sel = selected_goal.as_ref() == Some(&hit.goal);
-                                let is_pinned = self.state.is_goal_pinned(&hit.goal);
-                                let gref = hit.goal.clone();
-                                div()
-                                    .id(SharedString::from(format!("gw-hit-{}", gref.stable_key())))
-                                    .cursor_pointer()
-                                    .p(px(10.))
-                                    .rounded(px(10.))
-                                    .bg(if is_sel { p.card_selected } else { p.card_alt })
-                                    .border_1()
-                                    .border_color(if is_sel { p.accent } else { p.border })
-                                    .hover(|s| s.bg(p.card_hover))
-                                    .on_click(cx.listener(move |this, _, _w, cx| {
-                                        this.state.selected_goal = Some(gref.clone());
-                                        this.state.bump_motion();
-                                        cx.notify();
-                                    }))
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
                                     .child(
                                         div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text_muted)
+                                            .child("匹配目标列表"),
+                                    )
+                                    .child(motion::vektor_status_pill(
+                                        format!("{} 条", hits.len()),
+                                        p.info,
+                                        p.info_soft,
+                                        p.info,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("goal-candidates-scroll")
+                                    .w_full()
+                                    .max_h(px(560.))
+                                    .overflow_y_scroll()
+                                    .pr(px(2.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(7.))
+                                    .children(hits.into_iter().map(|hit| {
+                                        let is_sel = selected_goal.as_ref() == Some(&hit.goal);
+                                        let is_pinned = self.state.is_goal_pinned(&hit.goal);
+                                        let gref = hit.goal.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "gw-hit-{}",
+                                                gref.stable_key()
+                                            )))
+                                            .cursor_pointer()
+                                            .p(px(10.))
+                                            .rounded(px(10.))
+                                            .bg(if is_sel { p.card_selected } else { p.card_alt })
+                                            .border_1()
+                                            .border_color(if is_sel { p.accent } else { p.border })
+                                            .hover(|s| s.bg(p.card_hover))
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                this.state.selected_goal = Some(gref.clone());
+                                                this.state.bump_motion();
+                                                cx.notify();
+                                            }))
                                             .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(6.))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(p.text)
-                                                    .truncate()
-                                                    .child(hit.title_zh),
-                                            )
+                                            .flex_col()
+                                            .gap(px(4.))
                                             .child(
                                                 div()
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
-                                                    .gap(px(4.))
-                                                    .when(is_pinned, |el| {
-                                                        el.child(pill("置顶", p.accent, p.accent_soft))
-                                                    })
-                                                    .child(pill(
-                                                        &hit.category_zh,
-                                                        if hit.done { p.success } else { p.info },
-                                                        if hit.done { p.success_soft } else { p.info_soft },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_muted)
-                                            .truncate()
-                                            .child(hit.subtitle_zh),
-                                    )
-                            })),
+                                                    .justify_between()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(p.text)
+                                                            .truncate()
+                                                            .child(hit.title_zh),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .when(is_pinned, |el| {
+                                                                el.child(motion::vektor_status_pill(
+                                                                    "置顶",
+                                                                    p.accent,
+                                                                    p.accent_soft,
+                                                                    p.accent,
+                                                                ))
+                                                            })
+                                                            .child(motion::vektor_status_pill(
+                                                                hit.category_zh,
+                                                                if hit.done { p.success } else { p.info },
+                                                                if hit.done { p.success_soft } else { p.info_soft },
+                                                                if hit.done { p.success } else { p.info },
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_muted)
+                                                    .truncate()
+                                                    .child(hit.subtitle_zh),
+                                            )
+                                    })),
+                            ),
                     )
                     // 右栏：前置依赖步骤时间轴
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(360.))
+                            .min_w(px(320.))
+                            .max_w_full()
                             .child(match active_plan {
                                 Some(plan) => {
                                     let is_pinned = self.state.is_goal_pinned(&plan.goal);
@@ -435,6 +487,8 @@ impl AtlasApp {
                                                         )
                                                         .child(
                                                             div()
+                                                                .flex_1()
+                                                                .min_w_0()
                                                                 .flex()
                                                                 .flex_col()
                                                                 .gap(px(4.))
@@ -442,6 +496,7 @@ impl AtlasApp {
                                                                     div()
                                                                         .flex()
                                                                         .flex_row()
+                                                                        .flex_wrap()
                                                                         .items_center()
                                                                         .gap(px(8.))
                                                                         .child(
@@ -451,7 +506,27 @@ impl AtlasApp {
                                                                                 .text_color(p.text)
                                                                                 .child(plan.title_zh.clone()),
                                                                         )
-                                                                        .child(pill(&plan.category_zh, p.info, p.info_soft)),
+                                                                        .child(motion::vektor_status_pill(
+                                                                            plan.category_zh.clone(),
+                                                                            p.info,
+                                                                            p.info_soft,
+                                                                            p.info,
+                                                                        ))
+                                                                        .child(if plan.is_fully_done {
+                                                                            motion::vektor_status_pill(
+                                                                                "已完成",
+                                                                                p.success,
+                                                                                p.success_soft,
+                                                                                p.success,
+                                                                            )
+                                                                        } else {
+                                                                            motion::vektor_status_pill(
+                                                                                "待完成",
+                                                                                p.warning,
+                                                                                p.warning_soft,
+                                                                                p.warning,
+                                                                            )
+                                                                        }),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -518,7 +593,7 @@ impl AtlasApp {
                                                                 .child(if is_pinned {
                                                                     "已置顶（点击取消）"
                                                                 } else {
-                                                                    "置顶到悬浮窗"
+                                                                    "加入置顶追踪"
                                                                 }),
                                                         ),
                                                 ),
@@ -656,19 +731,50 @@ impl AtlasApp {
                                                                         .flex_row()
                                                                         .flex_wrap()
                                                                         .items_center()
+                                                                        .justify_between()
                                                                         .gap(px(6.))
-                                                                        .child(pill(step.step_kind.label_zh(), badge_fg, badge_bg))
                                                                         .child(
                                                                             div()
-                                                                                .text_sm()
-                                                                                .font_weight(FontWeight::BOLD)
-                                                                                .text_color(if step.completed {
-                                                                                    p.text_secondary
-                                                                                } else {
-                                                                                    p.text
-                                                                                })
-                                                                                .child(step.title_zh),
-                                                                        ),
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .flex()
+                                                                                .flex_row()
+                                                                                .flex_wrap()
+                                                                                .items_center()
+                                                                                .gap(px(6.))
+                                                                                .child(motion::vektor_status_pill(
+                                                                                    step.step_kind.label_zh(),
+                                                                                    badge_fg,
+                                                                                    badge_bg,
+                                                                                    badge_fg,
+                                                                                ))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_sm()
+                                                                                        .font_weight(FontWeight::BOLD)
+                                                                                        .text_color(if step.completed {
+                                                                                            p.text_secondary
+                                                                                        } else {
+                                                                                            p.text
+                                                                                        })
+                                                                                        .child(step.title_zh),
+                                                                                ),
+                                                                        )
+                                                                        .child(if step.completed {
+                                                                            motion::vektor_status_pill(
+                                                                                "已完成",
+                                                                                p.success,
+                                                                                p.success_soft,
+                                                                                p.success,
+                                                                            )
+                                                                        } else {
+                                                                            motion::vektor_status_pill(
+                                                                                "缺口",
+                                                                                p.danger,
+                                                                                p.danger_soft,
+                                                                                p.danger,
+                                                                            )
+                                                                        }),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -692,13 +798,16 @@ impl AtlasApp {
                                     .into_any_element()
                                 }
                                 None => div()
+                                    .relative()
                                     .p(px(28.))
                                     .rounded(px(16.))
                                     .bg(p.card)
                                     .border_1()
                                     .border_color(p.border)
+                                    .shadow(p.card_shadows())
                                     .text_sm()
                                     .text_color(p.text_muted)
+                                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
                                     .child("在左侧输入任意道具、掉落物、角色、挑战或成就即可查看完整前置链。")
                                     .into_any_element(),
                             }),

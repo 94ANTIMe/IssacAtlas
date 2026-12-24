@@ -1,5 +1,6 @@
-//! 平台辅助：exe 旁路径定位、PowerShell 文件选择框与 update.ps1 调用。
+//! 平台辅助：exe 旁路径定位、零子进程 Win32 进程检测、一次性目录扫描图标缓存、PowerShell 文件选择框与 update.ps1 调用。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -27,6 +28,32 @@ pub fn local_cache_icons_dir() -> PathBuf {
         .unwrap_or_else(|| exe_dir().join("icons"))
 }
 
+/// 定位随包内置的 `isaac_atlas_hud` Lua Mod 源目录：
+/// 优先 `<exe_dir>/mods/isaac_atlas_hud`（便携 ZIP 发布包），
+/// 其次回退至开发工作区路径（`exe_dir` 祖先目录及 `CARGO_MANIFEST_DIR/../../mods/isaac_atlas_hud`）。
+pub fn bundled_mod_source_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    let exe = exe_dir();
+    candidates.push(exe.join("mods").join("isaac_atlas_hud"));
+    for ancestor in exe.ancestors().skip(1).take(4) {
+        candidates.push(ancestor.join("mods").join("isaac_atlas_hud"));
+    }
+    let manifest_workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("mods")
+        .join("isaac_atlas_hud");
+    candidates.push(manifest_workspace);
+
+    if let Some(found) = candidates.iter().find(|p| p.join("main.lua").is_file()) {
+        return Some(found.canonicalize().unwrap_or_else(|_| found.clone()));
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.is_dir())
+        .map(|p| p.canonicalize().unwrap_or(p))
+}
+
 /// 主图标目录：优先返回随便携包内置的 `exe 旁 icons/`，缺失时兼容回退至本机 `%LOCALAPPDATA%\IsaacAtlas\icons`。
 pub fn icons_dir() -> PathBuf {
     let portable = exe_dir().join("icons");
@@ -34,6 +61,108 @@ pub fn icons_dir() -> PathBuf {
         return portable;
     }
     local_cache_icons_dir()
+}
+
+/// 一次性 `read_dir()` 扫描构建的全量图标索引（毫秒级，避免启动/刷新时产生数千次 `is_file()` 系统调用）。
+#[derive(Debug, Clone, Default)]
+pub struct IconCache {
+    pub items: HashMap<u32, PathBuf>,
+    pub chars: HashMap<u32, PathBuf>,
+    pub bosses: HashMap<MarkKind, PathBuf>,
+    pub trinkets: HashMap<u32, PathBuf>,
+}
+
+impl IconCache {
+    /// 复用已扫描的图标索引统计指定道具列表中已存在的图标数量（零磁盘 I/O）。
+    pub fn count_existing_items(&self, item_ids: &[u32]) -> usize {
+        item_ids
+            .iter()
+            .filter(|id| self.items.contains_key(id))
+            .count()
+    }
+}
+
+/// 将指定目录内所有 `<stem>.png` / `<stem>.webp` 一次性扫描为 stem -> PathBuf（同目录内 `.png` 严格优先于 `.webp`）。
+fn scan_icon_dir_once(dir: &Path) -> HashMap<String, PathBuf> {
+    let mut map: HashMap<String, PathBuf> = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let is_png = ext.eq_ignore_ascii_case("png");
+        let is_webp = !is_png && ext.eq_ignore_ascii_case("webp");
+        if !is_png && !is_webp {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let key = stem.to_ascii_lowercase();
+        if is_png {
+            map.insert(key, path);
+        } else {
+            map.entry(key).or_insert(path);
+        }
+    }
+    map
+}
+
+fn merge_numeric_icon_dir(target: &mut HashMap<u32, PathBuf>, dir: &Path) {
+    for (stem, path) in scan_icon_dir_once(dir) {
+        if let Ok(id) = stem.parse::<u32>() {
+            target.entry(id).or_insert(path);
+        }
+    }
+}
+
+fn merge_named_icon_dir(target: &mut HashMap<String, PathBuf>, dir: &Path) {
+    for (stem, path) in scan_icon_dir_once(dir) {
+        target.entry(stem).or_insert(path);
+    }
+}
+
+/// 扫描一对图标根目录（`primary` 优先，`fallback` 兜底）构建完整 `IconCache`。
+pub fn build_icon_cache_from_roots(primary: &Path, fallback: Option<&Path>) -> IconCache {
+    let mut cache = IconCache::default();
+    let mut roots: Vec<&Path> = vec![primary];
+    if let Some(fb) = fallback {
+        if fb != primary {
+            roots.push(fb);
+        }
+    }
+
+    let mut boss_by_key: HashMap<String, PathBuf> = HashMap::new();
+    for root in roots {
+        merge_numeric_icon_dir(&mut cache.items, root);
+        merge_numeric_icon_dir(&mut cache.chars, &root.join("chars"));
+        merge_numeric_icon_dir(&mut cache.chars, &root.join("characters"));
+        merge_named_icon_dir(&mut boss_by_key, &root.join("bosses"));
+        merge_numeric_icon_dir(&mut cache.trinkets, &root.join("trinkets"));
+    }
+
+    for mark in MarkKind::ALL_POST_IT {
+        let key = mark_icon_key(mark);
+        if let Some(p) = boss_by_key.get(key) {
+            cache.bosses.insert(mark, p.clone());
+        }
+    }
+    if let Some(p) = boss_by_key.get(mark_icon_key(MarkKind::AllHard)) {
+        cache.bosses.insert(MarkKind::AllHard, p.clone());
+    }
+
+    cache
+}
+
+/// 一次性扫描 `exe_dir/icons` 与 `%LOCALAPPDATA%\IsaacAtlas\icons`（含 `chars`/`characters`/`bosses`/`trinkets`），
+/// 构建全量图标缓存（单次扫描仅需数次 `read_dir`，耗时通常 < 3ms）。
+pub fn build_icon_cache() -> IconCache {
+    let portable = exe_dir().join("icons");
+    let local = local_cache_icons_dir();
+    build_icon_cache_from_roots(&portable, Some(&local))
 }
 
 /// 在指定目录中查找 `<item_id>.png` 或 `<item_id>.webp`（优先 PNG）。
@@ -56,12 +185,16 @@ pub fn resolve_item_icon_png(item_id: u32) -> Option<PathBuf> {
         .or_else(|| resolve_item_icon_in_dir(&local_cache_icons_dir(), item_id))
 }
 
-/// 统计当前可用（包内内置 + 本机缓存）道具图标数。
+/// 统计当前可用（包内内置 + 本机缓存）道具图标数（通过一次性目录扫描实现，零逐文件 `is_file()` 探测）。
 pub fn count_existing_icon_pngs(item_ids: &[u32]) -> usize {
-    item_ids
-        .iter()
-        .filter(|id| resolve_item_icon_png(**id).is_some())
-        .count()
+    let portable = exe_dir().join("icons");
+    let local = local_cache_icons_dir();
+    let mut items = HashMap::new();
+    merge_numeric_icon_dir(&mut items, &portable);
+    if local != portable {
+        merge_numeric_icon_dir(&mut items, &local);
+    }
+    item_ids.iter().filter(|id| items.contains_key(id)).count()
 }
 
 /// 在指定目录中查找 `<stem>.png` 或 `<stem>.webp`（优先 PNG）。
@@ -96,11 +229,15 @@ pub fn mark_icon_key(mark: MarkKind) -> &'static str {
     }
 }
 
-/// 逐文件双层查找角色图标：`exe/icons/chars/<id>.png` -> 本机缓存。
+/// 逐文件双层查找角色图标：`exe/icons/chars/<id>.png` -> `exe/icons/characters/<id>.png` -> 本机缓存。
 pub fn char_icon_path(char_id: u32) -> Option<PathBuf> {
     let key = char_id.to_string();
-    resolve_named_icon_in_dir(&exe_dir().join("icons").join("chars"), &key)
-        .or_else(|| resolve_named_icon_in_dir(&local_cache_icons_dir().join("chars"), &key))
+    let portable = exe_dir().join("icons");
+    let local = local_cache_icons_dir();
+    resolve_named_icon_in_dir(&portable.join("chars"), &key)
+        .or_else(|| resolve_named_icon_in_dir(&portable.join("characters"), &key))
+        .or_else(|| resolve_named_icon_in_dir(&local.join("chars"), &key))
+        .or_else(|| resolve_named_icon_in_dir(&local.join("characters"), &key))
 }
 
 /// 逐文件双层查找首领图标：`exe/icons/bosses/<mark>.png` -> 本机缓存。
@@ -575,7 +712,81 @@ pub fn launch_cold_update_rollback(
     }
 }
 
-/// 检测《以撒的结合》主程序 `isaac-ng.exe` 是否正在运行（静默无弹窗）。
+/// 比较以 `\0` 结尾的 UTF-16 缓冲区与 ASCII 目标串是否不区分大小写相等（零堆分配）。
+fn utf16_z_eq_ignore_ascii_case(buf: &[u16], target_ascii: &str) -> bool {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if len != target_ascii.len() {
+        return false;
+    }
+    buf[..len]
+        .iter()
+        .zip(target_ascii.bytes())
+        .all(|(&w, b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b))
+}
+
+/// 纯 Win32 `CreateToolhelp32Snapshot` 检测指定进程名是否正在运行（零子进程派发、零弹窗、亚毫秒级）。
+#[cfg(windows)]
+fn is_process_running_by_name(target_exe: &str) -> bool {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+        fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE || snapshot == 0 {
+            return false;
+        }
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+        let mut found = false;
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                if utf16_z_eq_ignore_ascii_case(&entry.sz_exe_file, target_exe) {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+        found
+    }
+}
+
+/// 检测《以撒的结合》主程序 `isaac-ng.exe` 是否正在运行（纯 Win32 Toolhelp32 快照，零子进程开销）。
 pub fn is_isaac_process_running() -> bool {
     #[cfg(not(windows))]
     {
@@ -583,16 +794,7 @@ pub fn is_isaac_process_running() -> bool {
     }
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("tasklist.exe");
-        cmd.args(["/FI", "IMAGENAME eq isaac-ng.exe", "/NH", "/FO", "CSV"]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        match cmd.output() {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-                text.contains("isaac-ng.exe")
-            }
-            Err(_) => false,
-        }
+        is_process_running_by_name("isaac-ng.exe")
     }
 }
 
@@ -768,13 +970,87 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
 pub fn open_external(target: &str) {
     #[cfg(windows)]
     {
-        if !target.starts_with("https://") && !Path::new(target).is_dir() {return;}
-        let mut cmd=Command::new("explorer.exe"); cmd.arg(target);
+        if !target.starts_with("https://") && !Path::new(target).is_dir() {
+            return;
+        }
+        let mut cmd = Command::new("explorer.exe");
+        cmd.arg(target);
         cmd.creation_flags(CREATE_NO_WINDOW);
         let _ = cmd.spawn();
     }
     #[cfg(not(windows))]
     {
         let _ = target;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_process_name_comparison_is_case_insensitive() {
+        let mut buf = [0u16; 32];
+        for (i, ch) in "Isaac-NG.EXE".encode_utf16().enumerate() {
+            buf[i] = ch;
+        }
+        assert!(utf16_z_eq_ignore_ascii_case(&buf, "isaac-ng.exe"));
+        assert!(!utf16_z_eq_ignore_ascii_case(&buf, "isaac-ng.ex"));
+        assert!(!utf16_z_eq_ignore_ascii_case(&buf, "explorer.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_toolhelp32_snapshot_finds_current_test_process_without_spawning() {
+        let cur_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap();
+        assert!(is_process_running_by_name(&cur_name));
+        assert!(!is_process_running_by_name("__nonexistent_isaac_atlas_proc__.exe"));
+    }
+
+    #[test]
+    fn single_pass_icon_cache_prefers_primary_and_png_over_webp() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("isaac_atlas_icon_cache_test_{stamp}"));
+        let primary = base.join("primary");
+        let fallback = base.join("fallback");
+        std::fs::create_dir_all(primary.join("chars")).unwrap();
+        std::fs::create_dir_all(primary.join("bosses")).unwrap();
+        std::fs::create_dir_all(fallback.join("characters")).unwrap();
+        std::fs::create_dir_all(fallback.join("trinkets")).unwrap();
+
+        std::fs::write(primary.join("1.webp"), b"w").unwrap();
+        std::fs::write(primary.join("1.png"), b"p").unwrap();
+        std::fs::write(fallback.join("1.png"), b"fb").unwrap();
+        std::fs::write(fallback.join("2.webp"), b"fb2").unwrap();
+        std::fs::write(primary.join("chars").join("0.png"), b"c0").unwrap();
+        std::fs::write(fallback.join("characters").join("1.png"), b"c1").unwrap();
+        std::fs::write(primary.join("bosses").join("delirium.png"), b"b").unwrap();
+        std::fs::write(fallback.join("trinkets").join("42.png"), b"t42").unwrap();
+
+        let cache = build_icon_cache_from_roots(&primary, Some(&fallback));
+        assert_eq!(cache.items.get(&1), Some(&primary.join("1.png")));
+        assert_eq!(cache.items.get(&2), Some(&fallback.join("2.webp")));
+        assert_eq!(cache.count_existing_items(&[1, 2, 3]), 2);
+        assert_eq!(cache.chars.get(&0), Some(&primary.join("chars").join("0.png")));
+        assert_eq!(
+            cache.chars.get(&1),
+            Some(&fallback.join("characters").join("1.png"))
+        );
+        assert_eq!(
+            cache.bosses.get(&MarkKind::Delirium),
+            Some(&primary.join("bosses").join("delirium.png"))
+        );
+        assert_eq!(
+            cache.trinkets.get(&42),
+            Some(&fallback.join("trinkets").join("42.png"))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -55,7 +55,21 @@ try {
         Copy-Item "crates\isaac-atlas-desktop\target\release\isaac-atlas-desktop.exe" (Join-Path $Stage "isaac-atlas-desktop.exe")
     }
 
-    # 3. 附带全量内置图标包（717 道具 + 34 角色 + 12 首领 + 188 饰品，仅随便携包发布，不提交 Git 源码树）
+    # 3. 附带随包原生 HUD Lua Mod（mods/isaac_atlas_hud，接入前置 MCM 2494192799）
+    $ModSrcDir = Join-Path $Root "mods\isaac_atlas_hud"
+    if (Test-Path -LiteralPath (Join-Path $ModSrcDir "main.lua")) {
+        Write-Host "3. 附带原生 HUD Lua 模组：$ModSrcDir ..."
+        $StageMod = Join-Path $Stage "mods\isaac_atlas_hud"
+        New-Item -ItemType Directory -Force -Path $StageMod | Out-Null
+        foreach ($mf in @("metadata.xml", "main.lua")) {
+            $mPath = Join-Path $ModSrcDir $mf
+            if (Test-Path -LiteralPath $mPath) {
+                Copy-Item -LiteralPath $mPath -Destination (Join-Path $StageMod $mf) -Force
+            }
+        }
+    }
+
+    # 4. 附带全量内置图标包（717 道具 + 34 角色 + 12 首领 + 188 饰品，仅随便携包发布，不提交 Git 源码树）
     $ResolvedIconsSrc = $BundleIconsDir
     if ([string]::IsNullOrWhiteSpace($ResolvedIconsSrc)) {
         $cand1 = Join-Path $Root "assets\bundled_icons"
@@ -96,6 +110,8 @@ try {
         $name = $entry.Name
         if ($name -like "*.dat" -or
             $name -ieq "preferences.json" -or
+            $name -ieq "runs_history.json" -or
+            $name -ieq "isaac_atlas_sync.lua" -or
             $name -like "*icon_cache*" -or
             $name -like "synced_catalog.json" -or
             $name -like "*.tmp" -or
@@ -169,10 +185,10 @@ try {
         app_version         = $appVer
         published_at        = (Get-Date).ToString("yyyy-MM-dd")
         release_notes       = @(
-            "全量 951 张图标（717 道具 + 34 角色 + 12 首领 + 188 饰品）直接内置在便携包中，无需在线更新；旧版冷更新升级后自动代入全部图标",
-            "新增基于 log.txt 纯只读监听的局内实时雷达（角色缺失红标 / 车轮战与死寂倒计时 / 本局首亮图鉴道具）",
-            "新增无侵入式游戏内覆盖层（自动贴附无边框全屏游戏右上角，平时鼠标穿透，呼出交互时游戏自动暂停）",
-            "原生支持有线 DualSense (PS5 / DS5 USB HID) 与 XInput 手柄操控：先长按 R1 再按 L1（或 Alt+I）呼出/收起覆层并无缝归还焦点"
+            "游戏内实时雷达全面升级为原生 Lua Mod HUD（随便携包附带 mods/isaac_atlas_hud，软件内一键安装/同步/卸载），接入 Steam 前置 Mod Config Menu (2494192799) 实时调节坐标、缩放、透明度与开关",
+            "新增独立「06 对局战史」页面：每局结束自动采集全部最终数值、道具构筑、饰品携带物、经过楼层与击杀首领，展示精美总结表并支持一键导出隐私脱敏长图 PNG",
+            "融合 MotionHarness CzC8bNie 精密工作台视觉与动效风格重构全局排版（保留羊皮纸/天使房/恶魔房三主题与插画），消除存档工坊、反查向导、角色标记、成就与推荐页全部大块空白",
+            "深度稳定性与后端性能优化：彻底移除易引发 DWM 卡顿的 Win32 悬浮窗，修复 DS5 异步 HID 栈内存崩溃与 tasklist 轮询卡顿，所有磁盘探测移至后台线程池并新增 O(1) 过滤缓存"
         )
         portable_zip_url    = $ghZipUrl
         portable_zip_sha256 = $zipSha

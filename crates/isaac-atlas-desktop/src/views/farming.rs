@@ -15,6 +15,7 @@ impl AtlasApp {
     ) -> impl IntoElement {
         let Some(guide) = self.state.farming_guide() else {
             return div()
+                .relative()
                 .p(px(28.))
                 .rounded(px(16.))
                 .bg(p.card)
@@ -25,6 +26,7 @@ impl AtlasApp {
                 .flex_col()
                 .items_center()
                 .gap(px(12.))
+                .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
                 .child(
                     div()
                         .text_base()
@@ -60,6 +62,273 @@ impl AtlasApp {
 
         let epoch = self.state.motion_epoch;
         let active_tag = self.state.farming_effect_tag;
+        let total_groups = guide.groups.len();
+
+        // 区分道具数 ≥3 的大池（通栏展开）与 ≤2 的精简池（双列等高网格，彻底消除单件大卡片空洞）
+        let mut rich_groups = Vec::new();
+        let mut compact_groups = Vec::new();
+        for (gidx, group) in guide.groups.into_iter().enumerate() {
+            if group.items.len() + group.locked_items.len() <= 2 {
+                compact_groups.push((gidx, group));
+            } else {
+                rich_groups.push((gidx, group));
+            }
+        }
+        let compact_rows: Vec<Vec<(usize, _)>> = compact_groups
+            .chunks(2)
+            .map(|c| c.to_vec())
+            .collect();
+
+        let build_pool_card = |gidx: usize,
+                               group: isaac_atlas_core::PoolFarmingGroup,
+                               cx: &mut Context<Self>| {
+            let scarcity_tag = match group.scarcity_rank {
+                1..=3 => ("高稀缺 · 建议重点收尾", p.danger, p.danger_soft),
+                4..=6 => ("中等稀缺 · 专项路线", p.warning, p.warning_soft),
+                _ => ("常规池 · 顺手扫池", p.info, p.info_soft),
+            };
+
+            div()
+                .w_full()
+                .h_full()
+                .p(px(16.))
+                .rounded(px(16.))
+                .bg(p.card)
+                .border_1()
+                .border_color(p.border)
+                .shadow(p.card_shadows())
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                // 池标题 + 已解锁/待解锁数量 + 稀缺标签
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text)
+                                        .child(group.pool_name_zh),
+                                )
+                                .when(group.unlocked_count > 0, |el| {
+                                    el.child(motion::vektor_status_pill(
+                                        format!("可立即刷 {} 件", group.unlocked_count),
+                                        p.success,
+                                        p.success_soft,
+                                        p.success,
+                                    ))
+                                })
+                                .when(group.locked_count > 0, |el| {
+                                    el.child(motion::vektor_status_pill(
+                                        format!("待解锁 {} 件", group.locked_count),
+                                        p.danger,
+                                        p.danger_soft,
+                                        p.danger,
+                                    ))
+                                }),
+                        )
+                        .child(motion::vektor_status_pill(
+                            scarcity_tag.0,
+                            scarcity_tag.1,
+                            scarcity_tag.2,
+                            scarcity_tag.1,
+                        )),
+                )
+                // 组合刷取建议条（结合效果+解锁状态）
+                .child(
+                    div()
+                        .p(px(11.))
+                        .rounded(px(10.))
+                        .bg(p.accent_soft)
+                        .border_l_2()
+                        .border_color(p.accent)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.accent)
+                                .child(group.combo_advice_zh),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(group.strategy_tip_zh),
+                        ),
+                )
+                // 区域 A：已解锁可直接同局刷出的道具
+                .when(!group.items.is_empty(), |box_el| {
+                    box_el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .children(group.items.into_iter().map(|item| {
+                                let iid = item.id;
+                                let (qfg, qbg) = p.quality_colors(item.quality);
+                                let icon_el: AnyElement =
+                                    if let Some(path) = self.state.icon_path_for(iid).cloned() {
+                                        img(path)
+                                            .w(px(30.))
+                                            .h(px(30.))
+                                            .object_fit(ObjectFit::Contain)
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .w(px(30.))
+                                            .h(px(30.))
+                                            .rounded(px(6.))
+                                            .bg(qbg)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(qfg)
+                                            .child(format!("{iid}"))
+                                            .into_any_element()
+                                    };
+
+                                div()
+                                    .id(SharedString::from(format!("farm-item-{gidx}-{iid}")))
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .rounded(px(10.))
+                                    .bg(p.card_alt)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .hover(|s| s.bg(p.card_hover).border_color(p.accent))
+                                    .active(|s| s.bg(p.card_active))
+                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                        this.state.selected_item_id = Some(iid);
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(icon_el)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(p.text)
+                                                            .child(item.name_zh),
+                                                    )
+                                                    .child(pill(
+                                                        Palette::quality_label(item.quality),
+                                                        qfg,
+                                                        qbg,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_muted)
+                                                    .child(item.effect_summary_zh),
+                                            ),
+                                    )
+                            })),
+                    )
+                })
+                // 区域 B：同池尚未解锁的道具（点击直达反查前置链）
+                .when(!group.locked_items.is_empty(), |box_el| {
+                    box_el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .pt(px(4.))
+                            .border_t_1()
+                            .border_color(p.border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.danger)
+                                    .child(format!(
+                                        "同池尚待解锁（{} 件，点击直达前置反查向导）：",
+                                        group.locked_items.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .children(group.locked_items.into_iter().take(12).map(
+                                        |item| {
+                                            let iid = item.id;
+                                            let (qfg, qbg) = p.quality_colors(item.quality);
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "farm-lock-{gidx}-{iid}"
+                                                )))
+                                                .cursor_pointer()
+                                                .px(px(9.))
+                                                .py(px(5.))
+                                                .rounded(px(9.))
+                                                .bg(p.danger_soft)
+                                                .border_1()
+                                                .border_color(p.danger)
+                                                .hover(|s| s.bg(p.card_hover))
+                                                .on_click(cx.listener(move |this, _, _w, cx| {
+                                                    this.state
+                                                        .open_goal_wizard_for(GoalRef::Item(iid));
+                                                    cx.notify();
+                                                }))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text)
+                                                        .child(format!("🔒 {}", item.name_zh)),
+                                                )
+                                                .child(pill(
+                                                    Palette::quality_label(item.quality),
+                                                    qfg,
+                                                    qbg,
+                                                ))
+                                        },
+                                    )),
+                            ),
+                    )
+                })
+        };
 
         div()
             .flex()
@@ -68,6 +337,7 @@ impl AtlasApp {
             // 顶部速览 KPI + 效果标签过滤栏
             .child(
                 div()
+                    .relative()
                     .p(px(18.))
                     .rounded(px(16.))
                     .bg(p.card)
@@ -77,6 +347,7 @@ impl AtlasApp {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
                     .child(
                         div()
                             .flex()
@@ -114,20 +385,23 @@ impl AtlasApp {
                                     .flex_row()
                                     .flex_wrap()
                                     .gap(px(8.))
-                                    .child(pill(
-                                        &format!("可立即刷 {} 件", guide.total_uncollected),
+                                    .child(motion::vektor_status_pill(
+                                        format!("可立即刷 {} 件", guide.total_uncollected),
                                         p.accent,
                                         p.accent_soft,
+                                        p.accent,
                                     ))
-                                    .child(pill(
-                                        &format!("同池待解锁 {} 件", guide.locked_uncollected),
+                                    .child(motion::vektor_status_pill(
+                                        format!("同池待解锁 {} 件", guide.locked_uncollected),
                                         p.danger,
                                         p.danger_soft,
+                                        p.danger,
                                     ))
-                                    .child(pill(
-                                        &format!("涉及 {} 个道具池", guide.groups.len()),
+                                    .child(motion::vektor_status_pill(
+                                        format!("涉及 {total_groups} 个道具池"),
                                         p.success,
                                         p.success_soft,
+                                        p.success,
                                     )),
                             ),
                     )
@@ -190,251 +464,44 @@ impl AtlasApp {
                             })),
                     ),
             )
-            // 按道具池稀缺度排序的组合刷取卡片
-            .children(guide.groups.into_iter().enumerate().map(|(gidx, group)| {
-                let scarcity_tag = match group.scarcity_rank {
-                    1..=3 => ("高稀缺 · 建议重点收尾", p.danger, p.danger_soft),
-                    4..=6 => ("中等稀缺 · 专项路线", p.warning, p.warning_soft),
-                    _ => ("常规池 · 顺手扫池", p.info, p.info_soft),
-                };
-
-                let pool_card = div()
-                    .w_full()
-                    .p(px(16.))
-                    .rounded(px(16.))
-                    .bg(p.card)
-                    .border_1()
-                    .border_color(p.border)
-                    .shadow(p.card_shadows())
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    // 池标题 + 已解锁/待解锁数量 + 稀缺标签
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(p.text)
-                                            .child(group.pool_name_zh),
-                                    )
-                                    .when(group.unlocked_count > 0, |el| {
-                                        el.child(pill(
-                                            &format!("可立即刷 {} 件", group.unlocked_count),
-                                            p.success,
-                                            p.success_soft,
-                                        ))
-                                    })
-                                    .when(group.locked_count > 0, |el| {
-                                        el.child(pill(
-                                            &format!("待解锁 {} 件", group.locked_count),
-                                            p.danger,
-                                            p.danger_soft,
-                                        ))
-                                    }),
-                            )
-                            .child(pill(scarcity_tag.0, scarcity_tag.1, scarcity_tag.2)),
-                    )
-                    // 组合刷取建议条（结合效果+解锁状态）
-                    .child(
-                        div()
-                            .p(px(11.))
-                            .rounded(px(10.))
-                            .bg(p.accent_soft)
-                            .border_l_2()
-                            .border_color(p.accent)
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.accent)
-                                    .child(group.combo_advice_zh),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_secondary)
-                                    .child(group.strategy_tip_zh),
-                            ),
-                    )
-                    // 区域 A：已解锁可直接同局刷出的道具
-                    .when(!group.items.is_empty(), |box_el| {
-                        box_el.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(8.))
-                                .children(group.items.into_iter().map(|item| {
-                                    let iid = item.id;
-                                    let (qfg, qbg) = p.quality_colors(item.quality);
-                                    let icon_el: AnyElement =
-                                        if let Some(path) = self.state.icon_path_for(iid).cloned() {
-                                            img(path)
-                                                .w(px(30.))
-                                                .h(px(30.))
-                                                .object_fit(ObjectFit::Contain)
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .w(px(30.))
-                                                .h(px(30.))
-                                                .rounded(px(6.))
-                                                .bg(qbg)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(qfg)
-                                                .child(format!("{iid}"))
-                                                .into_any_element()
-                                        };
-
-                                    div()
-                                        .id(SharedString::from(format!("farm-item-{gidx}-{iid}")))
-                                        .cursor_pointer()
-                                        .px(px(10.))
-                                        .py(px(7.))
-                                        .rounded(px(10.))
-                                        .bg(p.card_alt)
-                                        .border_1()
-                                        .border_color(p.border)
-                                        .hover(|s| s.bg(p.card_hover).border_color(p.accent))
-                                        .active(|s| s.bg(p.card_active))
-                                        .on_click(cx.listener(move |this, _, _w, cx| {
-                                            this.state.selected_item_id = Some(iid);
-                                            cx.notify();
-                                        }))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(icon_el)
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(2.))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(5.))
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(p.text)
-                                                                .child(item.name_zh),
-                                                        )
-                                                        .child(pill(
-                                                            Palette::quality_label(item.quality),
-                                                            qfg,
-                                                            qbg,
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(p.text_muted)
-                                                        .child(item.effect_summary_zh),
-                                                ),
-                                        )
-                                })),
-                        )
-                    })
-                    // 区域 B：同池尚未解锁的道具（点击直达反查前置链）
-                    .when(!group.locked_items.is_empty(), |box_el| {
-                        box_el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .pt(px(4.))
-                                .border_t_1()
-                                .border_color(p.border)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(p.danger)
-                                        .child(format!(
-                                            "同池尚待解锁（{} 件，点击直达前置反查向导）：",
-                                            group.locked_items.len()
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(6.))
-                                        .children(group.locked_items.into_iter().take(12).map(|item| {
-                                            let iid = item.id;
-                                            let (qfg, qbg) = p.quality_colors(item.quality);
-                                            div()
-                                                .id(SharedString::from(format!("farm-lock-{gidx}-{iid}")))
-                                                .cursor_pointer()
-                                                .px(px(9.))
-                                                .py(px(5.))
-                                                .rounded(px(9.))
-                                                .bg(p.danger_soft)
-                                                .border_1()
-                                                .border_color(p.danger)
-                                                .hover(|s| s.bg(p.card_hover))
-                                                .on_click(cx.listener(move |this, _, _w, cx| {
-                                                    this.state.open_goal_wizard_for(GoalRef::Item(iid));
-                                                    cx.notify();
-                                                }))
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(5.))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(p.text)
-                                                        .child(format!("🔒 {}", item.name_zh)),
-                                                )
-                                                .child(pill(
-                                                    Palette::quality_label(item.quality),
-                                                    qfg,
-                                                    qbg,
-                                                ))
-                                        })),
-                                ),
-                        )
-                    });
-
+            // 丰富道具池（≥3 件）：全宽展示
+            .children(rich_groups.into_iter().enumerate().map(|(idx, (gidx, group))| {
+                let pool_card = build_pool_card(gidx, group, cx);
                 motion::with_bento_entrance(
                     SharedString::from(format!("farm-pool-{gidx}")),
                     epoch,
-                    (gidx as u64).min(6) * 55,
+                    (idx as u64).min(6) * 45,
                     p.comet_accent,
                     16.0,
-                    gidx < 2,
+                    true,
                     pool_card,
                 )
+            }))
+            // 精简道具池（≤2 件）：双列等高 Bento 网格，消除稀疏大空白
+            .children(compact_rows.into_iter().enumerate().map(|(ridx, pair)| {
+                let single = pair.len() == 1;
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(12.))
+                    .children(pair.into_iter().map(|(gidx, group)| {
+                        let pool_card = build_pool_card(gidx, group, cx);
+                        div().flex_1().min_w_0().flex().flex_col().child(
+                            motion::with_bento_entrance(
+                                SharedString::from(format!("farm-pool-compact-{gidx}")),
+                                epoch,
+                                ((ridx as u64) + 2).min(8) * 40,
+                                p.comet_accent,
+                                16.0,
+                                true,
+                                pool_card,
+                            ),
+                        )
+                    }))
+                    .when(single, |row| row.child(div().flex_1().min_w_0()))
             }))
             .into_any_element()
     }
