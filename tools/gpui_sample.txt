@@ -1,0 +1,71 @@
+#![windows_subsystem = "windows"]
+
+mod model;
+mod storage;
+mod style;
+mod ui;
+
+use gpui_kit::{prelude::*, *};
+use gpui_kit_material::{icons::Assets, theme};
+use std::path::PathBuf;
+use storage::Store;
+use ui::Chat;
+
+fn history_path() -> PathBuf {
+    // A saved copy may be dropped on the executable to reopen it.
+    if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from)
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        && path.is_file()
+    {
+        return path.canonicalize().unwrap_or(path);
+    }
+    std::env::current_exe()
+        .expect("没有找到当前程序")
+        .with_file_name("data")
+        .join("chat.json")
+}
+
+fn main() {
+    let (store, history) = Store::load(history_path());
+    gpui_kit::application()
+        .with_assets(Assets::with(gpui_kit::assets::Assets))
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit_material::init(cx);
+            theme::init_component_theme(style::Palette::new(history.options.dark).scheme(), 1., cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit()
+                }
+            })
+            .detach();
+            let mut initial = size(px(1180.), px(780.));
+            if let Some(display) = cx.primary_display() {
+                let screen = display.bounds().size;
+                initial.width = initial.width.min(screen.width * 0.91);
+                initial.height = initial.height.min(screen.height * 0.86);
+            }
+            let options = WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("DeepSeek · 离线演示".into()),
+                    ..Default::default()
+                }),
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, initial, cx))),
+                window_min_size: Some(size(px(490.), px(470.))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                let view = cx.new(|cx| Chat::new(store, history, window, cx));
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    weak.update(cx, |this, cx| this.can_close(cx))
+                        .unwrap_or(true)
+                });
+                window.activate_window();
+                view
+            })
+            .detach_and_log_err(cx);
+        });
+}

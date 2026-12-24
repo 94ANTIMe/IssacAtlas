@@ -1,0 +1,14 @@
+{
+  "app_version": "0.2.0",
+  "published_at": "2026-12-24",
+  "release_notes": [
+    "新增非道具掉落物（饰品/胶囊/塔罗牌/符文魂石/特殊箱子）全量解锁分析",
+    "新增目标反查与解锁依赖向导，支持多目标置顶及悬浮窗置顶缺口模式",
+    "新增本地脱敏战绩卡 PNG 导出、道具效果语义标签检索与未收集池组合建议",
+    "全软件译名对齐灰机 Wiki《Project:译名表》，内置 GitHub Releases 免填链接自动冷更新"
+  ],
+  "portable_zip_url": "https://github.com/94ANTIMe/IssacAtlas/releases/download/v0.2.0/IsaacAtlas-win64-portable.zip",
+  "portable_zip_sha256": "eca89a3f41562853daf73e5f44502fd7466b7c272f831b356a0ad62afbf85e83",
+  "catalog_url": "https://raw.githubusercontent.com/94ANTIMe/IssacAtlas/main/data/offline_catalog.json",
+  "catalog_sha256": ""
+}

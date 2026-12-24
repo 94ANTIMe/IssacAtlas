@@ -1,0 +1,2133 @@
+//! 「存档工坊」统一视图：快捷修改器 + 备份与槽位克隆管家 + 双存档 PK 对比。
+
+use gpui_kit::component::input::Input;
+use gpui_kit::{prelude::*, *};
+use isaac_atlas_core::{EditorPreset, MarkCompletion, MarkKind, SaveSource, CHALLENGES};
+
+use crate::app_state::{EditorCategory, WorkshopSubTab};
+use crate::platform::{backups_dir, open_external};
+use crate::style::Palette;
+use crate::ui::{mark_short_zh, pill, short_name_glyph, AtlasApp};
+
+impl AtlasApp {
+    pub(crate) fn render_workshop(
+        &mut self,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sub = self.state.workshop_tab;
+        let backups_count = self.state.backups.len();
+        let feedback = self.state.editor_feedback.clone();
+
+        let body: AnyElement = match sub {
+            WorkshopSubTab::Editor => self.render_workshop_editor(p, cx).into_any_element(),
+            WorkshopSubTab::Backups => self.render_workshop_backups(p, cx).into_any_element(),
+            WorkshopSubTab::Compare => self.render_workshop_compare(p, cx).into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            // 子页签导航栏
+            .child(
+                div()
+                    .p(px(6.))
+                    .rounded(px(14.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow(p.card_shadows())
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children([
+                        (WorkshopSubTab::Editor, "快捷修改器".to_string()),
+                        (
+                            WorkshopSubTab::Backups,
+                            format!("备份与槽位克隆 ({backups_count})"),
+                        ),
+                        (WorkshopSubTab::Compare, "双存档对比 (好友 PK)".to_string()),
+                    ].into_iter().map(|(tab, label)| {
+                        let active = tab == sub;
+                        div()
+                            .id(SharedString::from(format!("ws-tab-{tab:?}")))
+                            .flex_1()
+                            .min_w(px(150.))
+                            .cursor_pointer()
+                            .py(px(9.))
+                            .px(px(14.))
+                            .rounded(px(10.))
+                            .bg(if active { p.accent } else { rgba(0x00000000) })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .font_weight(if active {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                p.on_accent
+                            } else {
+                                p.text_secondary
+                            })
+                            .hover(|s| if active { s } else { s.bg(p.card_hover) })
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                this.state.workshop_tab = tab;
+                                if tab == WorkshopSubTab::Backups {
+                                    this.state.refresh_backups();
+                                }
+                                cx.notify();
+                            }))
+                            .child(label)
+                    })),
+            )
+            // 操作反馈横幅
+            .when_some(feedback, |el, (ok, msg)| {
+                el.child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(12.))
+                        .bg(if ok { p.success_soft } else { p.danger_soft })
+                        .border_1()
+                        .border_color(if ok { p.success } else { p.danger })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if ok { p.success } else { p.danger })
+                                .child(msg),
+                        )
+                        .child(
+                            div()
+                                .id("ws-fb-dismiss")
+                                .cursor_pointer()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(999.))
+                                .bg(p.card)
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .on_click(cx.listener(|this, _, _w, cx| {
+                                    this.state.editor_feedback = None;
+                                    cx.notify();
+                                }))
+                                .child("知道了"),
+                        ),
+                )
+            })
+            .child(body)
+    }
+
+    // ------------------------------------------------------------------
+    // 子页签 1：快捷存档修改器
+    // ------------------------------------------------------------------
+
+    fn render_workshop_editor(
+        &mut self,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if self.state.active_snapshot.is_none() {
+            return div()
+                .p(px(28.))
+                .rounded(px(16.))
+                .bg(p.card)
+                .border_1()
+                .border_color(p.border)
+                .shadow(p.card_shadows())
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text)
+                        .child("请先在左侧选择一份本机存档，或导入 .dat 文件"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child("快捷修改器采用原地二进制补丁并重算 CRC32，所有覆写前都会强制自动备份。"),
+                )
+                .into_any_element();
+        }
+
+        let isaac_running = self.state.isaac_running;
+        let is_cloud = self.state.active_save_source == Some(SaveSource::SteamCloudLocalCopy);
+        let changes = self.state.editor_patch.change_count();
+        let summary_lines = self.state.editor_patch.summary_lines();
+        let cat = self.state.editor_category;
+
+        let active_path = self.state.active_save_path.clone();
+        let alt_slots: Vec<(u8, std::path::PathBuf)> = [1u8, 2, 3]
+            .into_iter()
+            .filter_map(|s| {
+                let sp = self.state.sibling_slot_path(s)?;
+                if active_path.as_deref() == Some(sp.as_path()) {
+                    None
+                } else {
+                    Some((s, sp))
+                }
+            })
+            .collect();
+
+        let editor_body: AnyElement = match cat {
+            EditorCategory::Marks => self.render_editor_marks(p, cx).into_any_element(),
+            EditorCategory::Counters => self.render_editor_counters(p, cx).into_any_element(),
+            EditorCategory::Achievements => {
+                self.render_editor_achievements(p, cx).into_any_element()
+            }
+            EditorCategory::Items => self.render_editor_items(p, cx).into_any_element(),
+            EditorCategory::Challenges => self.render_editor_challenges(p, cx).into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            // 顶部安全护栏 + 提交操作条
+            .child(
+                div()
+                    .p(px(16.))
+                    .rounded(px(16.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(if isaac_running { p.danger } else { p.border })
+                    .shadow(p.card_shadows())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(if isaac_running {
+                                        pill(
+                                            "isaac-ng.exe 运行中 · 已阻止覆写当前档",
+                                            p.danger,
+                                            p.danger_soft,
+                                        )
+                                    } else {
+                                        pill(
+                                            "游戏未运行 · 安全写入就绪",
+                                            p.success,
+                                            p.success_soft,
+                                        )
+                                    })
+                                    .when(is_cloud, |el| {
+                                        el.child(pill(
+                                            "Steam 云存档：关闭游戏再写 · 进游戏 Stats→Secrets 按 Alt+F2 同步成就",
+                                            p.warning,
+                                            p.warning_soft,
+                                        ))
+                                    })
+                                    .child(pill(
+                                        &format!("待提交改动：{changes} 项"),
+                                        if changes > 0 { p.accent } else { p.text_muted },
+                                        if changes > 0 {
+                                            p.accent_soft
+                                        } else {
+                                            p.neutral_soft
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when(changes > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .id("ed-discard")
+                                                .cursor_pointer()
+                                                .px(px(10.))
+                                                .py(px(6.))
+                                                .rounded(px(999.))
+                                                .bg(p.card_alt)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .text_xs()
+                                                .text_color(p.text_secondary)
+                                                .hover(|s| s.bg(p.card_hover))
+                                                .on_click(cx.listener(|this, _, _w, cx| {
+                                                    this.state.editor_patch.clear();
+                                                    this.state.editor_feedback = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("撤销草稿"),
+                                        )
+                                    })
+                                    // 另存到空/其他槽位（安全推荐）
+                                    .children(alt_slots.into_iter().map(|(slot_num, sp)| {
+                                        let disabled = changes == 0 || isaac_running;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "ed-save-slot-{slot_num}"
+                                            )))
+                                            .cursor(if disabled {
+                                                CursorStyle::Arrow
+                                            } else {
+                                                CursorStyle::PointingHand
+                                            })
+                                            .px(px(11.))
+                                            .py(px(6.))
+                                            .rounded(px(999.))
+                                            .bg(p.card_alt)
+                                            .border_1()
+                                            .border_color(if disabled {
+                                                p.border
+                                            } else {
+                                                p.info
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if disabled { p.text_muted } else { p.info })
+                                            .when(!disabled, |btn| {
+                                                btn.hover(|s| s.bg(p.info_soft)).on_click(
+                                                    cx.listener(move |this, _, _w, cx| {
+                                                        this.state.commit_editor_patch_to_path(
+                                                            &sp,
+                                                            false,
+                                                            &format!(
+                                                                "另存修改结果至槽位 {slot_num} 前的自动备份"
+                                                            ),
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                            })
+                                            .child(format!("存到槽位 {slot_num}"))
+                                    }))
+                                    // 另存为任意副本
+                                    .child({
+                                        let disabled = changes == 0;
+                                        div()
+                                            .id("ed-save-as")
+                                            .cursor(if disabled {
+                                                CursorStyle::Arrow
+                                            } else {
+                                                CursorStyle::PointingHand
+                                            })
+                                            .px(px(12.))
+                                            .py(px(6.))
+                                            .rounded(px(999.))
+                                            .bg(p.card_alt)
+                                            .border_1()
+                                            .border_color(if disabled {
+                                                p.border
+                                            } else {
+                                                p.border_strong
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if disabled { p.text_muted } else { p.text })
+                                            .when(!disabled, |btn| {
+                                                btn.hover(|s| s.bg(p.card_hover)).on_click(
+                                                    cx.listener(|this, _, _w, cx| {
+                                                        this.open_save_as_picker(cx);
+                                                    }),
+                                                )
+                                            })
+                                            .child("另存为副本...")
+                                    })
+                                    // 自动备份并覆写当前存档
+                                    .child({
+                                        let disabled = changes == 0 || isaac_running;
+                                        div()
+                                            .id("ed-commit-overwrite")
+                                            .cursor(if disabled {
+                                                CursorStyle::Arrow
+                                            } else {
+                                                CursorStyle::PointingHand
+                                            })
+                                            .px(px(14.))
+                                            .py(px(6.))
+                                            .rounded(px(999.))
+                                            .bg(if disabled { p.accent_soft } else { p.accent })
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if disabled {
+                                                p.accent
+                                            } else {
+                                                p.on_accent
+                                            })
+                                            .when(!disabled, |btn| {
+                                                btn.hover(|s| s.bg(p.accent_hover)).on_click(
+                                                    cx.listener(|this, _, _w, cx| {
+                                                        if let Some(path) =
+                                                            this.state.active_save_path.clone()
+                                                        {
+                                                            this.state.commit_editor_patch_to_path(
+                                                                &path,
+                                                                true,
+                                                                "快捷修改器覆写前的自动备份",
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                )
+                                            })
+                                            .child("自动备份并写入当前档")
+                                    }),
+                            ),
+                    )
+                    .when(!summary_lines.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(
+                                    summary_lines
+                                        .into_iter()
+                                        .map(|l| pill(&l, p.accent, p.accent_soft)),
+                                ),
+                        )
+                    }),
+            )
+            // 一键预设 Bento
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .children([
+                        EditorPreset::UnlockAllCharacters,
+                        EditorPreset::MaxDonationMachines,
+                        EditorPreset::DeadGodTestSave,
+                    ].into_iter().map(|preset| {
+                        div()
+                            .id(SharedString::from(format!("ed-preset-{preset:?}")))
+                            .flex_1()
+                            .min_w(px(210.))
+                            .cursor_pointer()
+                            .p(px(12.))
+                            .rounded(px(14.))
+                            .bg(p.card)
+                            .border_1()
+                            .border_color(p.border)
+                            .shadow(p.card_shadows())
+                            .hover(|s| s.bg(p.card_hover).border_color(p.accent))
+                            .active(|s| s.bg(p.card_active))
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                this.state.apply_editor_preset(preset);
+                                cx.notify();
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text)
+                                            .child(preset.label_zh()),
+                                    )
+                                    .child(pill("载入草稿", p.accent, p.accent_soft)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .line_height(relative(1.35))
+                                    .child(preset.desc_zh()),
+                            )
+                    })),
+            )
+            // 编辑模块切换栏
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .children([
+                                (EditorCategory::Marks, "角色通关红标"),
+                                (EditorCategory::Counters, "捐款机 / 伊甸币 / 连胜"),
+                                (EditorCategory::Challenges, "45 项挑战"),
+                                (EditorCategory::Items, "图鉴道具收集"),
+                                (EditorCategory::Achievements, "641 项成就"),
+                            ].into_iter().map(|(c, lbl)| {
+                                let active = c == cat;
+                                div()
+                                    .id(SharedString::from(format!("ed-cat-{c:?}")))
+                                    .cursor_pointer()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(999.))
+                                    .bg(if active { p.accent } else { p.card })
+                                    .border_1()
+                                    .border_color(if active { p.accent } else { p.border })
+                                    .text_xs()
+                                    .font_weight(if active {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active {
+                                        p.on_accent
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .hover(|s| if active { s } else { s.bg(p.card_hover) })
+                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                        this.state.editor_category = c;
+                                        cx.notify();
+                                    }))
+                                    .child(lbl)
+                            })),
+                    )
+                    .child({
+                        let linked = self.state.editor_link_mark_achievements;
+                        div()
+                            .id("ed-link-ach-toggle")
+                            .cursor_pointer()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(999.))
+                            .bg(if linked { p.success_soft } else { p.card })
+                            .border_1()
+                            .border_color(if linked { p.success } else { p.border })
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if linked { p.success } else { p.text_secondary })
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.state.editor_link_mark_achievements =
+                                    !this.state.editor_link_mark_achievements;
+                                cx.notify();
+                            }))
+                            .child(if linked {
+                                "✓ 改红标/挑战时自动联动对应奖励成就"
+                            } else {
+                                "○ 仅修改标记本身（不联动成就）"
+                            })
+                    }),
+            )
+            .child(editor_body)
+            .into_any_element()
+    }
+
+    fn render_editor_marks(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let sel_cid = self.state.editor_selected_char_id;
+        let chars: Vec<(u32, String, bool)> = self
+            .state
+            .catalog
+            .characters
+            .iter()
+            .map(|c| (c.id, c.name_zh.clone(), c.is_tainted))
+            .collect();
+        let sel_name = chars
+            .iter()
+            .find(|c| c.0 == sel_cid)
+            .map(|c| c.1.clone())
+            .unwrap_or_else(|| format!("角色 #{sel_cid}"));
+
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_start()
+            .gap(px(14.))
+            // 左侧角色选择池
+            .child(
+                div()
+                    .w(px(280.))
+                    .flex_shrink_0()
+                    .p(px(12.))
+                    .rounded(px(14.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow(p.card_shadows())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text_muted)
+                            .child("选择角色（34 名表/堕化角色）"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(5.))
+                            .children(chars.into_iter().map(|(cid, name, tainted)| {
+                                let active = cid == sel_cid;
+                                let hard_cnt = MarkKind::ALL_POST_IT
+                                    .iter()
+                                    .filter(|&&m| self.state.effective_mark(cid, m).is_hard())
+                                    .count();
+                                div()
+                                    .id(SharedString::from(format!("ed-char-{cid}")))
+                                    .cursor_pointer()
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .rounded(px(8.))
+                                    .bg(if active {
+                                        p.card_selected
+                                    } else {
+                                        p.card_alt
+                                    })
+                                    .border_1()
+                                    .border_color(if active { p.accent } else { p.border })
+                                    .text_xs()
+                                    .font_weight(if active {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        p.accent
+                                    } else if tainted {
+                                        p.text
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                        this.state.editor_selected_char_id = cid;
+                                        cx.notify();
+                                    }))
+                                    .child(format!("{name} {hard_cnt}/12"))
+                            })),
+                    ),
+            )
+            // 右侧 12 标记点选矩阵
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(340.))
+                    .p(px(16.))
+                    .rounded(px(14.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow(p.card_shadows())
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .when_some(
+                                        self.state.char_icon_path_for(sel_cid).cloned(),
+                                        |el, path| {
+                                            el.child(
+                                                img(path)
+                                                    .w(px(36.))
+                                                    .h(px(36.))
+                                                    .object_fit(ObjectFit::Contain),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text)
+                                            .child(format!("{sel_name} · 12 项通关标记")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .id("ed-char-all-hard")
+                                            .cursor_pointer()
+                                            .px(px(10.))
+                                            .py(px(5.))
+                                            .rounded(px(999.))
+                                            .bg(p.danger_soft)
+                                            .border_1()
+                                            .border_color(p.danger)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.danger)
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                this.state.set_char_all_marks(
+                                                    sel_cid,
+                                                    MarkCompletion::Hard,
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child("全部困难红标"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ed-char-clear-all")
+                                            .cursor_pointer()
+                                            .px(px(10.))
+                                            .py(px(5.))
+                                            .rounded(px(999.))
+                                            .bg(p.card_alt)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                this.state.set_char_all_marks(
+                                                    sel_cid,
+                                                    MarkCompletion::NotBeaten,
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child("全部清空"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("点击任意标记卡片循环切换：未通关 → 困难红标 → 普通 → 未通关。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .children(MarkKind::ALL_POST_IT.into_iter().map(|mk| {
+                                let eff = self.state.effective_mark(sel_cid, mk);
+                                let dirty = self.state.editor_patch.marks.contains_key(&(sel_cid, mk));
+                                let (fg, bg) = p.mark_colors(eff);
+                                let status_txt = match eff {
+                                    MarkCompletion::Hard => "困难红标",
+                                    MarkCompletion::Normal => "普通",
+                                    MarkCompletion::NotBeaten => "未通关",
+                                };
+                                div()
+                                    .id(SharedString::from(format!("ed-mk-{sel_cid}-{mk:?}")))
+                                    .w(px(148.))
+                                    .cursor_pointer()
+                                    .p(px(10.))
+                                    .rounded(px(12.))
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(if dirty { p.accent } else { p.border })
+                                    .hover(|s| s.border_color(p.accent))
+                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                        this.state.cycle_draft_mark(sel_cid, mk);
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .when_some(self.state.boss_icon_path_for(mk).cloned(), |el, path| {
+                                        el.child(
+                                            img(path)
+                                                .w(px(28.))
+                                                .h(px(28.))
+                                                .object_fit(ObjectFit::Contain),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(p.text)
+                                                    .child(mark_short_zh(mk)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                                    .child(if dirty {
+                                                        format!("{status_txt} *")
+                                                    } else {
+                                                        status_txt.to_string()
+                                                    }),
+                                            ),
+                                    )
+                            })),
+                    ),
+            )
+    }
+
+    fn render_editor_counters(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let orig = self
+            .state
+            .active_snapshot
+            .as_ref()
+            .map(|s| s.stats.clone())
+            .unwrap_or_default();
+        let eff = self.state.effective_stats();
+
+        let step_btn = |id: &'static str, label: &'static str, handler: fn(&mut AtlasApp)| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .px(px(9.))
+                .py(px(5.))
+                .rounded(px(8.))
+                .bg(p.card_alt)
+                .border_1()
+                .border_color(p.border)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .hover(|s| s.bg(p.card_hover).border_color(p.accent))
+                .on_click(cx.listener(move |this, _, _w, cx| {
+                    handler(this);
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        let card_shell = |title: &'static str,
+                          note: &'static str,
+                          orig_str: String,
+                          cur_str: String,
+                          dirty: bool,
+                          buttons: Vec<Stateful<Div>>| {
+            div()
+                .flex_1()
+                .min_w(px(270.))
+                .p(px(16.))
+                .rounded(px(14.))
+                .bg(p.card)
+                .border_1()
+                .border_color(if dirty { p.accent } else { p.border })
+                .shadow(p.card_shadows())
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child(title),
+                        )
+                        .child(pill(
+                            &format!("原值 {orig_str}"),
+                            p.text_muted,
+                            p.neutral_soft,
+                        )),
+                )
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if dirty { p.accent } else { p.text })
+                        .child(cur_str),
+                )
+                .child(div().text_xs().text_color(p.text_muted).child(note))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(buttons),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(12.))
+            .child(card_shell(
+                "商店捐款机（0–999）",
+                "最高限制 999 防止进游戏投币满 1000 炸机清零。",
+                orig.shop_donation_coins.to_string(),
+                format!("{} 金币", eff.shop_donation_coins),
+                self.state.editor_patch.shop_donation_coins.is_some(),
+                vec![
+                    step_btn("ed-sd-m100", "-100", |a| {
+                        let v = a.state.effective_stats().shop_donation_coins;
+                        a.state.set_draft_shop_donation(v.saturating_sub(100));
+                    }),
+                    step_btn("ed-sd-m10", "-10", |a| {
+                        let v = a.state.effective_stats().shop_donation_coins;
+                        a.state.set_draft_shop_donation(v.saturating_sub(10));
+                    }),
+                    step_btn("ed-sd-p10", "+10", |a| {
+                        let v = a.state.effective_stats().shop_donation_coins;
+                        a.state.set_draft_shop_donation(v.saturating_add(10));
+                    }),
+                    step_btn("ed-sd-p100", "+100", |a| {
+                        let v = a.state.effective_stats().shop_donation_coins;
+                        a.state.set_draft_shop_donation(v.saturating_add(100));
+                    }),
+                    step_btn("ed-sd-999", "拉满 999", |a| {
+                        a.state.set_draft_shop_donation(999);
+                    }),
+                ],
+            ))
+            .child(card_shell(
+                "贪婪捐款机（0–1000）",
+                "设 999 进贪婪再投 1 枚稳触解锁店主，或直接设 1000。",
+                orig.greed_donation_coins.to_string(),
+                format!("{} 金币", eff.greed_donation_coins),
+                self.state.editor_patch.greed_donation_coins.is_some(),
+                vec![
+                    step_btn("ed-gd-m100", "-100", |a| {
+                        let v = a.state.effective_stats().greed_donation_coins;
+                        a.state.set_draft_greed_donation(v.saturating_sub(100));
+                    }),
+                    step_btn("ed-gd-p100", "+100", |a| {
+                        let v = a.state.effective_stats().greed_donation_coins;
+                        a.state.set_draft_greed_donation(v.saturating_add(100));
+                    }),
+                    step_btn("ed-gd-999", "设 999", |a| {
+                        a.state.set_draft_greed_donation(999);
+                    }),
+                    step_btn("ed-gd-1000", "拉满 1000", |a| {
+                        a.state.set_draft_greed_donation(1000);
+                    }),
+                ],
+            ))
+            .child(card_shell(
+                "伊甸代币（Eden Tokens）",
+                "用于开局游玩表伊甸与堕化伊甸。",
+                orig.eden_tokens.to_string(),
+                format!("{} 枚", eff.eden_tokens),
+                self.state.editor_patch.eden_tokens.is_some(),
+                vec![
+                    step_btn("ed-et-m10", "-10", |a| {
+                        let v = a.state.effective_stats().eden_tokens;
+                        a.state.set_draft_eden_tokens(v.saturating_sub(10));
+                    }),
+                    step_btn("ed-et-p10", "+10", |a| {
+                        let v = a.state.effective_stats().eden_tokens;
+                        a.state.set_draft_eden_tokens(v.saturating_add(10));
+                    }),
+                    step_btn("ed-et-p100", "+100", |a| {
+                        let v = a.state.effective_stats().eden_tokens;
+                        a.state.set_draft_eden_tokens(v.saturating_add(100));
+                    }),
+                    step_btn("ed-et-999", "设 999", |a| {
+                        a.state.set_draft_eden_tokens(999);
+                    }),
+                ],
+            ))
+            .child(card_shell(
+                "当前连胜 / 最高连胜",
+                "支持修复误退导致的负连胜或微调连胜计数。",
+                format!("{} / {}", orig.win_streak, orig.best_streak),
+                format!("{} / {}", eff.win_streak, eff.best_streak),
+                self.state.editor_patch.win_streak.is_some()
+                    || self.state.editor_patch.best_streak.is_some(),
+                vec![
+                    step_btn("ed-ws-0", "连胜归零", |a| {
+                        a.state.set_draft_win_streak(0);
+                    }),
+                    step_btn("ed-ws-p1", "连胜 +1", |a| {
+                        let v = a.state.effective_stats().win_streak;
+                        a.state.set_draft_win_streak(v + 1);
+                    }),
+                    step_btn("ed-ws-p5", "连胜 +5", |a| {
+                        let v = a.state.effective_stats().win_streak;
+                        a.state.set_draft_win_streak(v + 5);
+                    }),
+                    step_btn("ed-bs-sync", "最高连胜同步", |a| {
+                        let v = a.state.effective_stats().win_streak.max(0) as u32;
+                        let best = a.state.effective_stats().best_streak.max(v);
+                        a.state.set_draft_best_streak(best);
+                    }),
+                ],
+            ))
+    }
+
+    fn render_editor_challenges(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .p(px(14.))
+            .rounded(px(14.))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.border)
+            .shadow(p.card_shadows())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text)
+                            .child("点击任意挑战卡片切换完成状态（45 项）"),
+                    )
+                    .child(
+                        div()
+                            .id("ed-ch-all-done")
+                            .cursor_pointer()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(999.))
+                            .bg(p.success_soft)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.success)
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                for c in CHALLENGES {
+                                    if !this.state.effective_challenge_completed(c.id) {
+                                        this.state.toggle_draft_challenge(c.id);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child("一键全部完成"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .children(CHALLENGES.iter().map(|ch| {
+                        let cid = ch.id;
+                        let done = self.state.effective_challenge_completed(cid);
+                        let dirty = self.state.editor_patch.completed_challenges.contains_key(&cid);
+                        div()
+                            .id(SharedString::from(format!("ed-ch-{cid}")))
+                            .w(px(210.))
+                            .cursor_pointer()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(10.))
+                            .bg(if done { p.success_soft } else { p.card_alt })
+                            .border_1()
+                            .border_color(if dirty {
+                                p.accent
+                            } else if done {
+                                p.success
+                            } else {
+                                p.border
+                            })
+                            .hover(|s| s.border_color(p.accent))
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                this.state.toggle_draft_challenge(cid);
+                                cx.notify();
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(format!("#{cid:02} {}", ch.name_zh)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if done { p.success } else { p.text_muted })
+                                    .child(if done { "✓" } else { "○" }),
+                            )
+                    })),
+            )
+    }
+
+    fn render_editor_items(&mut self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let kw = self.state.editor_search_query.trim().to_ascii_lowercase();
+        let filtered: Vec<_> = self
+            .state
+            .catalog
+            .items
+            .iter()
+            .filter(|i| {
+                kw.is_empty()
+                    || i.name_zh.to_ascii_lowercase().contains(&kw)
+                    || i.name_en.to_ascii_lowercase().contains(&kw)
+                    || i.id.to_string().contains(&kw)
+            })
+            .cloned()
+            .collect();
+        let per_page = 40usize;
+        let total_pages = filtered.len().div_ceil(per_page).max(1);
+        let page = self.state.editor_item_page.min(total_pages - 1);
+        self.state.editor_item_page = page;
+        let slice = &filtered[page * per_page..((page + 1) * per_page).min(filtered.len())];
+
+        div()
+            .p(px(14.))
+            .rounded(px(14.))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.border)
+            .shadow(p.card_shadows())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .rounded(px(8.))
+                            .bg(p.input_bg)
+                            .child(Input::new(&self.editor_search_input).cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("ed-item-prev")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .rounded(px(8.))
+                                    .bg(p.card_alt)
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .on_click(cx.listener(|this, _, _w, cx| {
+                                        this.state.editor_item_page =
+                                            this.state.editor_item_page.saturating_sub(1);
+                                        cx.notify();
+                                    }))
+                                    .child("上一页"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(format!("{}/{total_pages}", page + 1)),
+                            )
+                            .child(
+                                div()
+                                    .id("ed-item-next")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .rounded(px(8.))
+                                    .bg(p.card_alt)
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                        if this.state.editor_item_page + 1 < total_pages {
+                                            this.state.editor_item_page += 1;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("下一页"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(slice.iter().map(|item| {
+                        let iid = item.id;
+                        let collected = self.state.effective_item_collected(iid);
+                        let dirty = self.state.editor_patch.collected_items.contains_key(&iid);
+                        div()
+                            .id(SharedString::from(format!("ed-it-{iid}")))
+                            .w(px(192.))
+                            .cursor_pointer()
+                            .px(px(9.))
+                            .py(px(7.))
+                            .rounded(px(10.))
+                            .bg(if collected { p.success_soft } else { p.card_alt })
+                            .border_1()
+                            .border_color(if dirty {
+                                p.accent
+                            } else if collected {
+                                p.success
+                            } else {
+                                p.border
+                            })
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                this.state.toggle_draft_item_collected(iid);
+                                cx.notify();
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .when_some(self.state.icon_path_for(iid).cloned(), |el, path| {
+                                el.child(
+                                    img(path)
+                                        .w(px(22.))
+                                        .h(px(22.))
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(format!("C{iid} {}", item.name_zh)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if collected { p.success } else { p.text_muted })
+                                    .child(if collected { "✓" } else { "○" }),
+                            )
+                    })),
+            )
+    }
+
+    fn render_editor_achievements(
+        &mut self,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let kw = self.state.editor_search_query.trim().to_ascii_lowercase();
+        let filtered: Vec<_> = self
+            .state
+            .catalog
+            .achievements
+            .iter()
+            .filter(|a| {
+                kw.is_empty()
+                    || a.name_zh.to_ascii_lowercase().contains(&kw)
+                    || a.name_en
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&kw)
+                    || a.id.to_string().contains(&kw)
+            })
+            .cloned()
+            .collect();
+        let per_page = 36usize;
+        let total_pages = filtered.len().div_ceil(per_page).max(1);
+        let page = self.state.editor_ach_page.min(total_pages - 1);
+        self.state.editor_ach_page = page;
+        let slice = &filtered[page * per_page..((page + 1) * per_page).min(filtered.len())];
+
+        div()
+            .p(px(14.))
+            .rounded(px(14.))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.border)
+            .shadow(p.card_shadows())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .rounded(px(8.))
+                            .bg(p.input_bg)
+                            .child(Input::new(&self.editor_search_input).cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("ed-ach-prev")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .rounded(px(8.))
+                                    .bg(p.card_alt)
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .on_click(cx.listener(|this, _, _w, cx| {
+                                        this.state.editor_ach_page =
+                                            this.state.editor_ach_page.saturating_sub(1);
+                                        cx.notify();
+                                    }))
+                                    .child("上一页"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(format!("{}/{total_pages}", page + 1)),
+                            )
+                            .child(
+                                div()
+                                    .id("ed-ach-next")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .rounded(px(8.))
+                                    .bg(p.card_alt)
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                        if this.state.editor_ach_page + 1 < total_pages {
+                                            this.state.editor_ach_page += 1;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("下一页"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(slice.iter().map(|ach| {
+                        let aid = ach.id;
+                        let unlocked = self.state.effective_achievement(aid);
+                        let dirty = self.state.editor_patch.achievements.contains_key(&aid);
+                        div()
+                            .id(SharedString::from(format!("ed-ach-{aid}")))
+                            .w(px(240.))
+                            .cursor_pointer()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(10.))
+                            .bg(if unlocked { p.success_soft } else { p.card_alt })
+                            .border_1()
+                            .border_color(if dirty {
+                                p.accent
+                            } else if unlocked {
+                                p.success
+                            } else {
+                                p.border
+                            })
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                this.state.toggle_draft_achievement(aid);
+                                cx.notify();
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(format!("#{aid} {}", ach.name_zh)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if unlocked { p.success } else { p.text_muted })
+                                    .child(if unlocked { "✓" } else { "○" }),
+                            )
+                    })),
+            )
+    }
+
+    // ------------------------------------------------------------------
+    // 子页签 2：备份管家与槽位克隆
+    // ------------------------------------------------------------------
+
+    fn render_workshop_backups(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_save = self.state.active_save_path.is_some();
+        let backups = self.state.backups.clone();
+        let bk_dir_str = backups_dir().to_string_lossy().to_string();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            // 顶部快捷动作：手动快照 + 槽位克隆
+            .child(
+                div()
+                    .p(px(16.))
+                    .rounded(px(16.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow(p.card_shadows())
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child("时间戳快照备份 & 槽位一键克隆"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child("可以把 1 号主档完整克隆到 2/3 号槽位当实验档，所有覆写前都会先自动留档。"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("bk-create-now")
+                                    .cursor(if has_save {
+                                        CursorStyle::PointingHand
+                                    } else {
+                                        CursorStyle::Arrow
+                                    })
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(999.))
+                                    .bg(if has_save { p.accent } else { p.accent_soft })
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if has_save { p.on_accent } else { p.accent })
+                                    .when(has_save, |el| {
+                                        el.hover(|s| s.bg(p.accent_hover)).on_click(cx.listener(
+                                            |this, _, _w, cx| {
+                                                this.state.create_manual_backup();
+                                                cx.notify();
+                                            },
+                                        ))
+                                    })
+                                    .child("立即备份当前存档"),
+                            )
+                            .children([1u8, 2, 3].into_iter().map(|slot| {
+                                div()
+                                    .id(SharedString::from(format!("bk-clone-{slot}")))
+                                    .cursor(if has_save {
+                                        CursorStyle::PointingHand
+                                    } else {
+                                        CursorStyle::Arrow
+                                    })
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .rounded(px(999.))
+                                    .bg(p.card_alt)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if has_save { p.text } else { p.text_muted })
+                                    .when(has_save, |el| {
+                                        el.hover(|s| s.bg(p.card_hover).border_color(p.accent))
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                this.state.clone_current_save_to_slot(slot);
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .child(format!("克隆到槽位 {slot}"))
+                            }))
+                            .child(
+                                div()
+                                    .id("bk-open-dir")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .rounded(px(999.))
+                                    .bg(p.card_alt)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .hover(|s| s.bg(p.card_hover))
+                                    .on_click(move |_, _, _| {
+                                        let _ = std::fs::create_dir_all(&bk_dir_str);
+                                        open_external(&bk_dir_str);
+                                    })
+                                    .child("打开备份目录"),
+                            ),
+                    ),
+            )
+            // 历史备份清单
+            .child(
+                div()
+                    .p(px(16.))
+                    .rounded(px(16.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow(p.card_shadows())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text)
+                            .child(format!("历史备份列表（共 {} 份）", backups.len())),
+                    )
+                    .when(backups.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .py(px(24.))
+                                .text_center()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child("尚无备份。点击上方「立即备份当前存档」，或在快捷修改器执行写入时自动生成。"),
+                        )
+                    })
+                    .children(backups.into_iter().map(|bk| {
+                        let id_restore = bk.id.clone();
+                        let id_del = bk.id.clone();
+                        div()
+                            .p(px(12.))
+                            .rounded(px(12.))
+                            .bg(p.card_alt)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(220.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(pill(&bk.created_label, p.info, p.info_soft))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(p.text)
+                                                    .child(bk.source_filename),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_muted)
+                                                    .child(format!("{} B", bk.file_size)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .child(bk.note),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("bk-res-{}", bk.id)))
+                                            .cursor_pointer()
+                                            .px(px(10.))
+                                            .py(px(5.))
+                                            .rounded(px(999.))
+                                            .bg(p.accent_soft)
+                                            .border_1()
+                                            .border_color(p.accent)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.accent)
+                                            .hover(|s| s.bg(p.card_hover))
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                this.state.restore_backup_by_id(&id_restore);
+                                                cx.notify();
+                                            }))
+                                            .child("一键恢复"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("bk-del-{}", bk.id)))
+                                            .cursor_pointer()
+                                            .px(px(9.))
+                                            .py(px(5.))
+                                            .rounded(px(999.))
+                                            .bg(p.card)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_xs()
+                                            .text_color(p.danger)
+                                            .hover(|s| s.bg(p.danger_soft))
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                this.state.delete_backup_by_id(&id_del);
+                                                cx.notify();
+                                            }))
+                                            .child("删除"),
+                                    ),
+                            )
+                    })),
+            )
+    }
+
+    // ------------------------------------------------------------------
+    // 子页签 3：双存档对比（好友 PK）
+    // ------------------------------------------------------------------
+
+    fn render_workshop_compare(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let local_slots: Vec<(String, std::path::PathBuf)> = self
+            .state
+            .discovery
+            .accounts
+            .iter()
+            .flat_map(|acc| {
+                acc.slots.iter().filter(|s| s.exists).map(|s| {
+                    (
+                        format!("{} · 槽位{}", acc.label.chars().take(8).collect::<String>(), s.slot),
+                        s.path.clone(),
+                    )
+                })
+            })
+            .collect();
+
+        let cmp = self.state.comparison.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            // 选择对比存档栏
+            .child(
+                div()
+                    .p(px(16.))
+                    .rounded(px(16.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow(p.card_shadows())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child("选择对比存档（本机其他槽位或朋友的 .dat）"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .id("cmp-pick-file")
+                                            .cursor_pointer()
+                                            .px(px(12.))
+                                            .py(px(6.))
+                                            .rounded(px(999.))
+                                            .bg(p.accent)
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.on_accent)
+                                            .hover(|s| s.bg(p.accent_hover))
+                                            .on_click(cx.listener(|this, _, _w, cx| {
+                                                this.open_compare_file_picker(cx);
+                                            }))
+                                            .child("导入对比 .dat 文件"),
+                                    )
+                                    .when(cmp.is_some(), |el| {
+                                        el.child(
+                                            div()
+                                                .id("cmp-clear")
+                                                .cursor_pointer()
+                                                .px(px(10.))
+                                                .py(px(6.))
+                                                .rounded(px(999.))
+                                                .bg(p.card_alt)
+                                                .text_xs()
+                                                .text_color(p.text_secondary)
+                                                .on_click(cx.listener(|this, _, _w, cx| {
+                                                    this.state.clear_compare_save();
+                                                    cx.notify();
+                                                }))
+                                                .child("清除对比"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(!local_slots.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(local_slots.into_iter().enumerate().map(|(idx, (lbl, sp))| {
+                                    let lbl_click = lbl.clone();
+                                    div()
+                                        .id(SharedString::from(format!("cmp-slot-{idx}")))
+                                        .cursor_pointer()
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(999.))
+                                        .bg(p.card_alt)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .hover(|s| s.bg(p.card_hover).border_color(p.accent))
+                                        .on_click(cx.listener(move |this, _, _w, cx| {
+                                            this.state.load_compare_save(&sp, lbl_click.clone());
+                                            cx.notify();
+                                        }))
+                                        .child(format!("对比：{lbl}"))
+                                })),
+                        )
+                    }),
+            )
+            // 对比正文
+            .when_some(cmp, |el, report| {
+                let pk_metric = |title: &'static str, lv: String, rv: String, l_win: bool, r_win: bool| {
+                    div()
+                        .flex_1()
+                        .min_w(px(170.))
+                        .p(px(12.))
+                        .rounded(px(12.))
+                        .bg(p.card_alt)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(div().text_xs().text_color(p.text_muted).child(title))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if l_win { p.success } else { p.text })
+                                        .child(lv),
+                                )
+                                .child(div().text_xs().text_color(p.text_muted).child("VS"))
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if r_win { p.info } else { p.text })
+                                        .child(rv),
+                                ),
+                        )
+                };
+
+                let item_chip_box = |title: String,
+                                     accent: Rgba,
+                                     items: Vec<isaac_atlas_core::CompareItemBrief>,
+                                     tag: &'static str| {
+                    div()
+                        .flex_1()
+                        .min_w(px(260.))
+                        .p(px(14.))
+                        .rounded(px(14.))
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow(p.card_shadows())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(accent)
+                                .child(title),
+                        )
+                        .when(items.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child("无差异项"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(items.into_iter().take(18).map(|it| {
+                                    let iid = it.id;
+                                    let (qfg, qbg) = p.quality_colors(it.quality);
+                                    div()
+                                        .id(SharedString::from(format!("cmp-{tag}-{iid}")))
+                                        .cursor_pointer()
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .rounded(px(8.))
+                                        .bg(p.card_alt)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .hover(|s| s.border_color(p.accent))
+                                        .on_click(cx.listener(move |this, _, _w, cx| {
+                                            this.state.selected_item_id = Some(iid);
+                                            cx.notify();
+                                        }))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .when_some(
+                                            self.state.icon_path_for(iid).cloned(),
+                                            |row, path| {
+                                                row.child(
+                                                    img(path)
+                                                        .w(px(20.))
+                                                        .h(px(20.))
+                                                        .object_fit(ObjectFit::Contain),
+                                                )
+                                            },
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text)
+                                                .child(it.name_zh),
+                                        )
+                                        .child(pill(
+                                            Palette::quality_label(it.quality),
+                                            qfg,
+                                            qbg,
+                                        ))
+                                })),
+                        )
+                };
+
+                el.child(
+                    div()
+                        .p(px(16.))
+                        .rounded(px(16.))
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow(p.card_shadows())
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(pill(&format!("左：{}", report.left_label), p.success, p.success_soft))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text)
+                                        .child("双档全维度 PK 记分板"),
+                                )
+                                .child(pill(&format!("右：{}", report.right_label), p.info, p.info_soft)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .child(pk_metric(
+                                    "Dead God 综合进度",
+                                    format!("{:.1}%", report.left_dead_god_pct),
+                                    format!("{:.1}%", report.right_dead_god_pct),
+                                    report.left_dead_god_pct > report.right_dead_god_pct,
+                                    report.right_dead_god_pct > report.left_dead_god_pct,
+                                ))
+                                .child(pk_metric(
+                                    "已解锁成就",
+                                    format!("{}", report.left_achievements),
+                                    format!("{}", report.right_achievements),
+                                    report.left_achievements > report.right_achievements,
+                                    report.right_achievements > report.left_achievements,
+                                ))
+                                .child(pk_metric(
+                                    "图鉴已收集",
+                                    format!("{}", report.left_collected),
+                                    format!("{}", report.right_collected),
+                                    report.left_collected > report.right_collected,
+                                    report.right_collected > report.left_collected,
+                                ))
+                                .child(pk_metric(
+                                    "困难红标数",
+                                    format!("{}", report.left_hard_marks),
+                                    format!("{}", report.right_hard_marks),
+                                    report.left_hard_marks > report.right_hard_marks,
+                                    report.right_hard_marks > report.left_hard_marks,
+                                ))
+                                .child(pk_metric(
+                                    "Q4 道具已解锁",
+                                    format!("{}", report.left_q4_unlocked),
+                                    format!("{}", report.right_q4_unlocked),
+                                    report.left_q4_unlocked > report.right_q4_unlocked,
+                                    report.right_q4_unlocked > report.left_q4_unlocked,
+                                ))
+                                .child(pk_metric(
+                                    "45 项挑战",
+                                    format!("{}", report.left_challenges),
+                                    format!("{}", report.right_challenges),
+                                    report.left_challenges > report.right_challenges,
+                                    report.right_challenges > report.left_challenges,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(12.))
+                        .child(item_chip_box(
+                            format!("仅左方已解锁 Q3/Q4 ({})", report.left_only_high_items.len()),
+                            p.success,
+                            report.left_only_high_items,
+                            "lo",
+                        ))
+                        .child(item_chip_box(
+                            format!("仅右方已解锁 Q3/Q4 ({})", report.right_only_high_items.len()),
+                            p.info,
+                            report.right_only_high_items,
+                            "ro",
+                        ))
+                        .child(item_chip_box(
+                            format!("双方共同未解锁 Q3/Q4 ({})", report.both_missing_high_items.len()),
+                            p.warning,
+                            report.both_missing_high_items,
+                            "bm",
+                        )),
+                )
+                // 34 名角色困难红标对比表
+                .child(
+                    div()
+                        .p(px(16.))
+                        .rounded(px(16.))
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow(p.card_shadows())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child("34 名角色困难红标对比（左 vs 右）"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(report.character_rows.into_iter().map(|row| {
+                                    div()
+                                        .w(px(195.))
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded(px(10.))
+                                        .bg(p.card_alt)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .min_w_0()
+                                                .child(
+                                                    if let Some(path) = self
+                                                        .state
+                                                        .char_icon_path_for(row.character_id)
+                                                        .cloned()
+                                                    {
+                                                        img(path)
+                                                            .w(px(20.))
+                                                            .h(px(20.))
+                                                            .object_fit(ObjectFit::Contain)
+                                                            .into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .w(px(20.))
+                                                            .h(px(20.))
+                                                            .rounded(px(4.))
+                                                            .bg(p.card)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child(short_name_glyph(&row.name_zh))
+                                                            .into_any_element()
+                                                    },
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.text)
+                                                        .truncate()
+                                                        .child(row.name_zh),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if row.left_hard > row.right_hard {
+                                                    p.success
+                                                } else if row.right_hard > row.left_hard {
+                                                    p.info
+                                                } else {
+                                                    p.text_muted
+                                                })
+                                                .child(format!(
+                                                    "{} : {}",
+                                                    row.left_hard, row.right_hard
+                                                )),
+                                        )
+                                })),
+                        ),
+                )
+            })
+    }
+}

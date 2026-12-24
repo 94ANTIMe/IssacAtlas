@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/isaac-atlas-core",
+    "crates/isaac-atlas-cli",
+]
+# 桌面端依赖 longbridge/gpui-kit、rusqlite、reqwest 与 rfd，
+# 这些依赖未预缓存于本机离线环境，因此独立放置以避免阻塞核心库与 CLI 的离线构建和测试。
+# 在联网环境下可进入 crates/isaac-atlas-desktop 执行 `cargo build --release`。
+exclude = [
+    "crates/isaac-atlas-desktop",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+dirs = "6"
+pico-args = "0.5"
+regex = "1.13"
+roxmltree = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tempfile = "3.27"
+thiserror = "2.0"

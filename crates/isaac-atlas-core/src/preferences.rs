@@ -1,0 +1,80 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AtlasError, Result};
+use crate::goal_wizard::GoalRef;
+use crate::model::{GameVersion, RouteStrategy};
+
+fn default_true() -> bool {
+    true
+}
+
+/// 本机用户偏好（不随分享包分发，不写入公开资料库 SQLite）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppPreferences {
+    pub last_save_path: Option<PathBuf>,
+    pub last_account_id: Option<String>,
+    pub last_slot: Option<u8>,
+    pub preferred_game_version: GameVersion,
+    pub preferred_strategy: RouteStrategy,
+    pub custom_game_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub preferred_theme: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_watch_save: bool,
+    #[serde(default = "default_true")]
+    pub record_timeline: bool,
+    #[serde(default)]
+    pub update_manifest_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_hot_reload_catalog: bool,
+    #[serde(default)]
+    pub pinned_goals: Vec<GoalRef>,
+    #[serde(default = "default_true")]
+    pub recap_export_privacy_mask: bool,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            last_save_path: None,
+            last_account_id: None,
+            last_slot: None,
+            preferred_game_version: GameVersion::RepentancePlus,
+            preferred_strategy: RouteStrategy::Quality4First,
+            custom_game_dir: None,
+            preferred_theme: None,
+            auto_watch_save: true,
+            record_timeline: true,
+            update_manifest_url: None,
+            auto_hot_reload_catalog: true,
+            pinned_goals: Vec::new(),
+            recap_export_privacy_mask: true,
+        }
+    }
+}
+
+impl AppPreferences {
+    pub fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| AtlasError::Io {
+                path: parent.to_path_buf(),
+                source: e,
+            })?;
+        }
+        let body = serde_json::to_string_pretty(self)?;
+        fs::write(path, body).map_err(|e| AtlasError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        })
+    }
+}

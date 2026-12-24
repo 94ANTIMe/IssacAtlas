@@ -1,0 +1,16 @@
+[package]
+name = "isaac-atlas-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "以撒的结合：忏悔+ 存档分析器本地命令行入口"
+
+[[bin]]
+name = "isaac-atlas"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+isaac-atlas-core = { path = "../isaac-atlas-core" }
+pico-args.workspace = true
+serde_json.workspace = true

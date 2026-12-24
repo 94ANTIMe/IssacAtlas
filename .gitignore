@@ -1,0 +1,28 @@
+# Rust build outputs
+/target/
+/crates/isaac-atlas-desktop/target/
+**/*.rs.bk
+
+# Portable distribution packages & local caches
+/dist/
+icons/
+data/synced_catalog.json
+preferences.json
+
+# Player saves & private data (NEVER commit!)
+*.dat
+*.bak
+*.tmp
+
+# Local logs, debug captures & scratch directories
+*.log
+ui.png
+ui.err
+before.sha
+report.txt
+ResourceExtractor_log.txt
+/sources/
+/briefs/
+/isaac-atlas-motion/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,24 @@
+[package]
+name = "isaac-atlas-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "以撒的结合：忏悔+ 存档解析、版本化离线资料库、状态分析与路线规划核心库"
+
+[features]
+default = []
+# 以下特性在联网安装 rusqlite / reqwest 后可启用：
+# sqlite = ["dep:rusqlite"]
+# net = ["dep:reqwest"]
+
+[dependencies]
+dirs.workspace = true
+regex.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
