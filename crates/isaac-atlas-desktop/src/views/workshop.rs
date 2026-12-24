@@ -1,14 +1,141 @@
 //! 「存档工坊」统一视图：快捷修改器 + 备份与槽位克隆管家 + 双存档 PK 对比。
 
+use std::sync::Arc;
+
 use gpui_kit::component::input::Input;
 use gpui_kit::{prelude::*, *};
-use isaac_atlas_core::{EditorPreset, MarkCompletion, MarkKind, SaveSource, CHALLENGES};
+use isaac_atlas_core::{
+    model::AchievementDef, EditorPreset, MarkCompletion, MarkKind, SaveSource, UnlockableCategory,
+    CHALLENGES,
+};
 
-use crate::app_state::{EditorCategory, WorkshopSubTab};
+use crate::app_state::{AtlasDesktopState, EditorCategory, WorkshopSubTab};
 use crate::motion;
 use crate::platform::{backups_dir, open_external};
 use crate::style::Palette;
 use crate::ui::{mark_short_zh, pill, short_name_glyph, AtlasApp};
+
+fn workshop_achievement_icon(
+    state: &AtlasDesktopState,
+    ach: &AchievementDef,
+) -> Option<Arc<Image>> {
+    if ach.reward_kind == "item" {
+        if let Some(im) = ach.reward_ref_id.and_then(|id| state.item_image(id)) {
+            return Some(im);
+        }
+    } else if ach.reward_kind == "trinket" {
+        if let Some(im) = ach.reward_ref_id.and_then(|id| state.trinket_image(id)) {
+            return Some(im);
+        }
+    }
+    if let Some(it) = state
+        .catalog
+        .items
+        .iter()
+        .find(|i| i.achievement_id == Some(ach.id))
+    {
+        if let Some(im) = state.item_image(it.id) {
+            return Some(im);
+        }
+    }
+    if let Some(u) = state
+        .catalog
+        .unlockables
+        .iter()
+        .find(|u| u.achievement_id == Some(ach.id))
+    {
+        if let Some(im) = state.unlockable_image(&u.id, u.category, u.numeric_id) {
+            return Some(im);
+        }
+    }
+    if let Some(c) = state
+        .catalog
+        .characters
+        .iter()
+        .find(|c| c.unlock_achievement_id == Some(ach.id))
+    {
+        if let Some(im) = state.char_image(c.id) {
+            return Some(im);
+        }
+    }
+    if let Some(im) = ach.mark_kind.and_then(|mk| state.boss_image(mk)) {
+        return Some(im);
+    }
+    ach.character_id.and_then(|cid| state.char_image(cid))
+}
+
+fn workshop_challenge_icon(
+    state: &AtlasDesktopState,
+    challenge_id: u32,
+    achievement_id: Option<u32>,
+    reward_zh: &str,
+) -> Option<Arc<Image>> {
+    if let Some(aid) = achievement_id {
+        if let Some(ach) = state.catalog.achievements.iter().find(|a| a.id == aid) {
+            if let Some(im) = workshop_achievement_icon(state, ach) {
+                return Some(im);
+            }
+        }
+        if let Some(it) = state
+            .catalog
+            .items
+            .iter()
+            .find(|i| i.achievement_id == Some(aid))
+        {
+            if let Some(im) = state.item_image(it.id) {
+                return Some(im);
+            }
+        }
+        if let Some(u) = state
+            .catalog
+            .unlockables
+            .iter()
+            .find(|u| u.achievement_id == Some(aid))
+        {
+            if let Some(im) = state.unlockable_image(&u.id, u.category, u.numeric_id) {
+                return Some(im);
+            }
+        }
+        if let Some(c) = state
+            .catalog
+            .characters
+            .iter()
+            .find(|c| c.unlock_achievement_id == Some(aid))
+        {
+            if let Some(im) = state.char_image(c.id) {
+                return Some(im);
+            }
+        }
+    }
+    match challenge_id {
+        7 => return state.unlockable_image("", UnlockableCategory::CardTarot, 0),
+        31 => return state.item_image(214).or_else(|| state.char_image(8)),
+        32 => {
+            return state
+                .char_image(1)
+                .or_else(|| state.unlockable_image("", UnlockableCategory::Pill, 0))
+        }
+        34 => return state.char_image(6).or_else(|| state.trinket_image(34)),
+        43 => {
+            return state
+                .unlockable_image("", UnlockableCategory::CardTarot, 0)
+                .or_else(|| state.char_image(19))
+        }
+        44 => return state.item_image(580).or_else(|| state.char_image(16)),
+        45 => return state.item_image(721),
+        _ => {}
+    }
+    let cat = if reward_zh.contains("胶囊") || reward_zh.contains("药丸") {
+        UnlockableCategory::Pill
+    } else if reward_zh.contains("符文") || reward_zh.contains("魂石") {
+        UnlockableCategory::RuneSoul
+    } else if reward_zh.contains("卡") || reward_zh.contains("牌") {
+        UnlockableCategory::CardTarot
+    } else {
+        UnlockableCategory::PickupOther
+    };
+    state.unlockable_image("", cat, 0)
+}
 
 impl AtlasApp {
     pub(crate) fn render_workshop(
@@ -691,17 +818,28 @@ impl AtlasApp {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(5.))
-                                    .when_some(
-                                        self.state.char_icon_path_for(cid).cloned(),
-                                        |el, path| {
-                                            el.child(
-                                                img(path)
-                                                    .w(px(18.))
-                                                    .h(px(18.))
-                                                    .object_fit(ObjectFit::Contain),
-                                            )
-                                        },
-                                    )
+                                    .child(match self.state.char_image(cid) {
+                                        Some(icon) => img(icon)
+                                            .w(px(18.))
+                                            .h(px(18.))
+                                            .flex_shrink_0()
+                                            .object_fit(ObjectFit::Contain)
+                                            .into_any_element(),
+                                        None => div()
+                                            .w(px(18.))
+                                            .h(px(18.))
+                                            .flex_shrink_0()
+                                            .rounded(px(4.))
+                                            .bg(p.card)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text_muted)
+                                            .child(short_name_glyph(&name))
+                                            .into_any_element(),
+                                    })
                                     .child(
                                         div()
                                             .text_xs()
@@ -759,17 +897,30 @@ impl AtlasApp {
                                     .flex_wrap()
                                     .items_center()
                                     .gap(px(8.))
-                                    .when_some(
-                                        self.state.char_icon_path_for(sel_cid).cloned(),
-                                        |el, path| {
-                                            el.child(
-                                                img(path)
-                                                    .w(px(36.))
-                                                    .h(px(36.))
-                                                    .object_fit(ObjectFit::Contain),
-                                            )
-                                        },
-                                    )
+                                    .child(match self.state.char_image(sel_cid) {
+                                        Some(icon) => img(icon)
+                                            .w(px(36.))
+                                            .h(px(36.))
+                                            .flex_shrink_0()
+                                            .object_fit(ObjectFit::Contain)
+                                            .into_any_element(),
+                                        None => div()
+                                            .w(px(36.))
+                                            .h(px(36.))
+                                            .flex_shrink_0()
+                                            .rounded(px(8.))
+                                            .bg(p.card_alt)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text_muted)
+                                            .child(short_name_glyph(&sel_name))
+                                            .into_any_element(),
+                                    })
                                     .child(
                                         div()
                                             .text_base()
@@ -899,18 +1050,30 @@ impl AtlasApp {
                                             .flex_row()
                                             .items_center()
                                             .gap(px(9.))
-                                            .when_some(
-                                                self.state.boss_icon_path_for(mk).cloned(),
-                                                |el, path| {
-                                                    el.child(
-                                                        img(path)
-                                                            .w(px(28.))
-                                                            .h(px(28.))
-                                                            .flex_shrink_0()
-                                                            .object_fit(ObjectFit::Contain),
-                                                    )
-                                                },
-                                            )
+                                            .child(match self.state.boss_image(mk) {
+                                                Some(icon) => img(icon)
+                                                    .w(px(28.))
+                                                    .h(px(28.))
+                                                    .flex_shrink_0()
+                                                    .object_fit(ObjectFit::Contain)
+                                                    .into_any_element(),
+                                                None => div()
+                                                    .w(px(28.))
+                                                    .h(px(28.))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(6.))
+                                                    .bg(p.card)
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(fg)
+                                                    .child(short_name_glyph(mark_short_zh(mk)))
+                                                    .into_any_element(),
+                                            })
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -980,6 +1143,7 @@ impl AtlasApp {
                           orig_str: String,
                           cur_str: String,
                           dirty: bool,
+                          progress: Option<f32>,
                           buttons: Vec<Stateful<Div>>| {
             div()
                 .relative()
@@ -1029,11 +1193,30 @@ impl AtlasApp {
                         .text_color(if dirty { p.accent } else { p.text })
                         .child(cur_str),
                 )
+                .when_some(progress, |el, ratio| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .h(px(5.))
+                            .rounded(px(999.))
+                            .bg(p.card_alt)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(ratio.clamp(0.0, 1.0)))
+                                    .rounded(px(999.))
+                                    .bg(if dirty { p.accent } else { p.warning }),
+                            ),
+                    )
+                })
                 .child(div().text_xs().text_color(p.text_muted).child(note))
                 .child(
                     div()
                         .mt_auto()
-                        .pt(px(2.))
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(p.border)
                         .flex()
                         .flex_row()
                         .flex_wrap()
@@ -1049,6 +1232,7 @@ impl AtlasApp {
                 orig.shop_donation_coins.to_string(),
                 format!("{} 金币", eff.shop_donation_coins),
                 self.state.editor_patch.shop_donation_coins.is_some(),
+                Some(eff.shop_donation_coins as f32 / 999.0),
                 vec![
                     step_btn("ed-sd-m100", "-100", |a| {
                         let v = a.state.effective_stats().shop_donation_coins;
@@ -1077,6 +1261,7 @@ impl AtlasApp {
                 orig.greed_donation_coins.to_string(),
                 format!("{} 金币", eff.greed_donation_coins),
                 self.state.editor_patch.greed_donation_coins.is_some(),
+                Some(eff.greed_donation_coins as f32 / 1000.0),
                 vec![
                     step_btn("ed-gd-m100", "-100", |a| {
                         let v = a.state.effective_stats().greed_donation_coins;
@@ -1100,6 +1285,7 @@ impl AtlasApp {
                 orig.eden_tokens.to_string(),
                 format!("{} 枚", eff.eden_tokens),
                 self.state.editor_patch.eden_tokens.is_some(),
+                None,
                 vec![
                     step_btn("ed-et-m10", "-10", |a| {
                         let v = a.state.effective_stats().eden_tokens;
@@ -1125,6 +1311,7 @@ impl AtlasApp {
                 format!("{} / {}", eff.win_streak, eff.best_streak),
                 self.state.editor_patch.win_streak.is_some()
                     || self.state.editor_patch.best_streak.is_some(),
+                None,
                 vec![
                     step_btn("ed-ws-0", "连胜归零", |a| {
                         a.state.set_draft_win_streak(0);
@@ -1282,11 +1469,51 @@ impl AtlasApp {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text)
-                                            .truncate()
-                                            .child(format!("#{cid:02} {}", ch.name_zh)),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                match workshop_challenge_icon(
+                                                    &self.state,
+                                                    cid,
+                                                    ch.achievement_id,
+                                                    ch.reward_zh,
+                                                ) {
+                                                    Some(icon) => img(icon)
+                                                        .w(px(22.))
+                                                        .h(px(22.))
+                                                        .flex_shrink_0()
+                                                        .object_fit(ObjectFit::Contain)
+                                                        .into_any_element(),
+                                                    None => div()
+                                                        .w(px(22.))
+                                                        .h(px(22.))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(5.))
+                                                        .bg(p.card)
+                                                        .border_1()
+                                                        .border_color(p.border)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(p.text_muted)
+                                                        .child(format!("{cid:02}"))
+                                                        .into_any_element(),
+                                                },
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(format!("#{cid:02} {}", ch.name_zh)),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -1446,18 +1673,30 @@ impl AtlasApp {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(6.))
-                                    .when_some(
-                                        self.state.icon_path_for(iid).cloned(),
-                                        |el, path| {
-                                            el.child(
-                                                img(path)
-                                                    .w(px(22.))
-                                                    .h(px(22.))
-                                                    .flex_shrink_0()
-                                                    .object_fit(ObjectFit::Contain),
-                                            )
-                                        },
-                                    )
+                                    .child(match self.state.item_image(iid) {
+                                        Some(icon) => img(icon)
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .flex_shrink_0()
+                                            .object_fit(ObjectFit::Contain)
+                                            .into_any_element(),
+                                        None => div()
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .flex_shrink_0()
+                                            .rounded(px(5.))
+                                            .bg(p.card)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(9.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text_muted)
+                                            .child(format!("{iid}"))
+                                            .into_any_element(),
+                                    })
                                     .child(
                                         div()
                                             .flex_1()
@@ -1641,10 +1880,45 @@ impl AtlasApp {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_xs()
-                                            .text_color(p.text)
-                                            .truncate()
-                                            .child(format!("#{aid} {}", ach.name_zh)),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                match workshop_achievement_icon(&self.state, ach) {
+                                                    Some(icon) => img(icon)
+                                                        .w(px(22.))
+                                                        .h(px(22.))
+                                                        .flex_shrink_0()
+                                                        .object_fit(ObjectFit::Contain)
+                                                        .into_any_element(),
+                                                    None => div()
+                                                        .w(px(22.))
+                                                        .h(px(22.))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(5.))
+                                                        .bg(p.card)
+                                                        .border_1()
+                                                        .border_color(p.border)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(9.))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(p.text_muted)
+                                                        .child(format!("#{aid}"))
+                                                        .into_any_element(),
+                                                },
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(format!("#{aid} {}", ach.name_zh)),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -2072,6 +2346,7 @@ impl AtlasApp {
             .when_some(cmp, |el, report| {
                 let pk_metric = |title: &'static str, lv: String, rv: String, l_win: bool, r_win: bool| {
                     div()
+                        .relative()
                         .flex_1()
                         .min_w_0()
                         .p(px(12.))
@@ -2079,9 +2354,19 @@ impl AtlasApp {
                         .bg(p.card_alt)
                         .border_1()
                         .border_color(p.border)
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
                         .gap(px(6.))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(1.))
+                                .bg(p.hairline),
+                        )
                         .child(
                             div()
                                 .text_xs()
@@ -2221,17 +2506,28 @@ impl AtlasApp {
                                             .flex_row()
                                             .items_center()
                                             .gap(px(5.))
-                                            .when_some(
-                                                self.state.icon_path_for(iid).cloned(),
-                                                |row, path| {
-                                                    row.child(
-                                                        img(path)
-                                                            .w(px(20.))
-                                                            .h(px(20.))
-                                                            .object_fit(ObjectFit::Contain),
-                                                    )
-                                                },
-                                            )
+                                            .child(match self.state.item_image(iid) {
+                                                Some(icon) => img(icon)
+                                                    .w(px(20.))
+                                                    .h(px(20.))
+                                                    .flex_shrink_0()
+                                                    .object_fit(ObjectFit::Contain)
+                                                    .into_any_element(),
+                                                None => div()
+                                                    .w(px(20.))
+                                                    .h(px(20.))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(4.))
+                                                    .bg(qbg)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(9.))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(qfg)
+                                                    .child(format!("{iid}"))
+                                                    .into_any_element(),
+                                            })
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -2410,14 +2706,11 @@ impl AtlasApp {
                                                         .items_center()
                                                         .gap(px(5.))
                                                         .child(
-                                                            if let Some(path) = self
+                                                            if let Some(icon) = self
                                                                 .state
-                                                                .char_icon_path_for(
-                                                                    row.character_id,
-                                                                )
-                                                                .cloned()
+                                                                .char_image(row.character_id)
                                                             {
-                                                                img(path)
+                                                                img(icon)
                                                                     .w(px(20.))
                                                                     .h(px(20.))
                                                                     .flex_shrink_0()

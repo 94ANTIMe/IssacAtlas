@@ -1,28 +1,35 @@
 //! IsaacAtlas 完整可交互 GPUI Kit 桌面界面。
 
-use std::time::Duration;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{prelude::*, *};
 use isaac_atlas_core::{
     collect_mod_saved_runs, evaluate_update_check, extract_lua_run_records_from_log,
-    parse_update_manifest_json, EffectTag, GoalRef, ItemState, MarkCompletion, MarkKind,
-    RouteStrategy, SaveSource, APP_VERSION, DEFAULT_GITHUB_RELEASE_API_URL,
+    inspect_mod_environment, install_or_update_hud_mod, parse_update_manifest_json,
+    sync_save_snapshot_to_mod, uninstall_hud_mod, EffectTag, GoalRef, ItemState, MarkCompletion,
+    MarkKind, RouteStrategy, SaveSource, APP_VERSION, DEFAULT_GITHUB_RELEASE_API_URL,
+    HUD_MOD_FOLDER_NAME,
 };
 
 use crate::app_state::{
     AchViewMode, AchievementFilter, ActiveTab, AtlasDesktopState, CharacterFilter, CollectedFilter,
-    DisplayItem, ItemsViewMode, PlannerViewMode, QualityFilter,
+    DisplayItem, ItemsViewMode, NavLayout, PlannerViewMode, QualityFilter,
 };
 use crate::game_lore::{boss_intro_zh, character_intro_zh};
 use crate::gamepad::{GamepadAction, GamepadService};
 use crate::motion;
 use crate::platform::{
-    is_isaac_process_running, launch_cold_update_apply, launch_cold_update_rollback, open_external,
-    pick_dat_file_via_powershell, pick_file_with_filter_via_powershell, run_app_check_script,
-    run_update_script, save_dat_file_via_powershell, save_png_file_via_powershell,
+    bundled_mod_source_dir, is_isaac_process_running, launch_cold_update_apply,
+    launch_cold_update_rollback, open_external, pick_dat_file_via_powershell,
+    pick_file_with_filter_via_powershell, run_app_check_script, run_update_script,
+    save_dat_file_via_powershell, save_png_file_via_powershell,
 };
 use crate::recap_card::{build_recap_card_payload, render_recap_card_png};
+use crate::run_summary_card::render_run_summary_card_png;
 use crate::style::{AppTheme, Palette};
 use crate::theme_art::{self, ThemeArtworkBundle};
 
@@ -49,7 +56,7 @@ impl AtlasApp {
             ImageFormat::Png,
             include_bytes!("../assets/app_icon.png").to_vec(),
         ));
-        let theme_art = ThemeArtworkBundle::load();
+        let theme_art = ThemeArtworkBundle::load_with_icon_cache(&state.icon_cache_raw);
         let gamepad = GamepadService::start();
         gamepad.set_enabled(state.prefs.gamepad_enabled);
         gamepad.set_window_focused(window.is_window_active());
@@ -222,12 +229,14 @@ impl AtlasApp {
         })
         .detach();
 
-        // 2. 纯后台非阻塞监听协程（每 3 秒执行一次）：所有进程检测、Mod 战史导入与磁盘元数据检查均在后台线程完成，绝不阻塞 UI 线程
+        // 2. 纯后台零空闲 I/O 监听协程（每 3 秒执行一次）：
+        //    - 空闲周期仅做轻量 metadata 签名比对（零文件读取、零 JSON 解析、零 reg.exe）；
+        //    - 仅当 log.txt 或 Mod save*.dat 签名真实变化时，才在后台线程池执行读取与解析。
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
 
-                // 先轻量取出只读快照参数（不持有任何锁、不做磁盘 I/O）
+                // 阶段 A：轻量取出只读元数据快照参数（无大对象克隆、无磁盘 I/O）
                 let params = this
                     .update(cx, |view, _| {
                         (
@@ -236,6 +245,8 @@ impl AtlasApp {
                             view.state.active_save_path.clone(),
                             view.state.watched_mtime,
                             view.state.watched_len,
+                            view.state.watched_log_mtime,
+                            view.state.watched_mod_runs_sig,
                             view.state.prefs.auto_watch_save,
                             view.state.prefs.auto_hot_reload_catalog,
                             view.state.watched_catalog_mtime,
@@ -248,6 +259,8 @@ impl AtlasApp {
                     save_path_opt,
                     watched_mtime,
                     watched_len,
+                    watched_log_mtime,
+                    watched_mod_runs_sig,
                     auto_watch_save,
                     auto_hot_reload,
                     watched_cat_mtime,
@@ -256,8 +269,10 @@ impl AtlasApp {
                     break;
                 };
 
-                // 全部耗时探测（Win32 Toolhelp32 进程检查 + 存档/资料库 mtime + 日志尾部读取）放到后台线程池
-                let (running, save_dirty, cat_dirty, log_tail_opt) = cx
+                // 后台轻量探测：Win32 Toolhelp32 + 文件 metadata 签名比对（空闲时零文件读取）
+                let game_dir_probe = game_dir_opt.clone();
+                let log_path_probe = log_path_opt.clone();
+                let (running, save_dirty, cat_dirty, new_log_sig, new_mod_runs_sig) = cx
                     .background_executor()
                     .spawn(async move {
                         let run = is_isaac_process_running();
@@ -279,19 +294,64 @@ impl AtlasApp {
                         } else {
                             false
                         };
-                        let tail = log_path_opt.as_ref().and_then(|lp| {
-                            use std::io::{Read, Seek, SeekFrom};
-                            let mut f = std::fs::File::open(lp).ok()?;
-                            let len = f.metadata().ok()?.len();
-                            let start = len.saturating_sub(256 * 1024);
-                            let _ = f.seek(SeekFrom::Start(start));
-                            let mut buf = Vec::new();
-                            let _ = f.read_to_end(&mut buf);
-                            Some(String::from_utf8_lossy(&buf).into_owned())
+                        let log_sig = log_path_probe.as_ref().and_then(|lp| {
+                            let meta = std::fs::metadata(lp).ok()?;
+                            let mt = meta.modified().ok()?;
+                            Some((mt, meta.len()))
                         });
-                        (run, s_dirty, c_dirty, tail)
+                        let mod_sig = game_dir_probe
+                            .as_deref()
+                            .map(compute_mod_runs_signature)
+                            .unwrap_or(0);
+                        (run, s_dirty, c_dirty, log_sig, mod_sig)
                     })
                     .await;
+
+                let log_dirty = new_log_sig.is_some() && new_log_sig != watched_log_mtime;
+                let mod_runs_dirty =
+                    new_mod_runs_sig != 0 && new_mod_runs_sig != watched_mod_runs_sig;
+
+                // 阶段 B：仅当 log.txt 或 save*.dat 真实发生变动时，才在后台线程池解析战史（绝不阻塞 UI 线程）
+                let incoming_runs = if log_dirty || mod_runs_dirty {
+                    let ctx_snap = this
+                        .update(cx, |view, _| {
+                            (view.state.catalog.clone(), view.state.report.clone())
+                        })
+                        .ok();
+                    let Some((catalog_snap, report_snap)) = ctx_snap else {
+                        break;
+                    };
+                    let gd_bg = game_dir_opt.clone();
+                    let lp_bg = log_path_opt.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let mut incoming = Vec::new();
+                            if mod_runs_dirty {
+                                if let Some(gd) = gd_bg.as_deref() {
+                                    incoming.extend(collect_mod_saved_runs(
+                                        gd,
+                                        &catalog_snap,
+                                        report_snap.as_ref(),
+                                    ));
+                                }
+                            }
+                            if log_dirty {
+                                if let Some(lp) = lp_bg.as_deref() {
+                                    if let Some(tail) = read_file_tail_utf8(lp, 256 * 1024) {
+                                        incoming.extend(extract_lua_run_records_from_log(
+                                            &tail,
+                                            &catalog_snap,
+                                            report_snap.as_ref(),
+                                        ));
+                                    }
+                                }
+                            }
+                            incoming
+                        })
+                        .await
+                } else {
+                    Vec::new()
+                };
 
                 let ok = this
                     .update(cx, |view, cx| {
@@ -300,31 +360,21 @@ impl AtlasApp {
                             view.state.isaac_running = running;
                             changed = true;
                         }
+                        if new_log_sig != view.state.watched_log_mtime {
+                            view.state.watched_log_mtime = new_log_sig;
+                        }
+                        if new_mod_runs_sig != view.state.watched_mod_runs_sig {
+                            view.state.watched_mod_runs_sig = new_mod_runs_sig;
+                        }
                         if save_dirty && view.state.poll_watched_save_change() {
                             changed = true;
                         }
                         if cat_dirty && view.state.poll_hot_catalog_change() {
                             changed = true;
                         }
-                        // 从 Mod save*.dat 与 log.txt 增量导入已结束的对局战史
-                        let mut incoming = Vec::new();
-                        if let Some(gd) = game_dir_opt.as_ref() {
-                            if save_dirty || !running {
-                                incoming.extend(collect_mod_saved_runs(
-                                    gd,
-                                    &view.state.catalog,
-                                    view.state.report.as_ref(),
-                                ));
-                            }
-                        }
-                        if let Some(tail) = log_tail_opt.as_deref() {
-                            incoming.extend(extract_lua_run_records_from_log(
-                                tail,
-                                &view.state.catalog,
-                                view.state.report.as_ref(),
-                            ));
-                        }
-                        if view.state.apply_incoming_run_records(incoming) > 0 {
+                        if !incoming_runs.is_empty()
+                            && view.state.apply_incoming_run_records(incoming_runs) > 0
+                        {
                             changed = true;
                         }
                         if changed {
@@ -446,7 +496,7 @@ impl AtlasApp {
     }
 
     /// 处理桌面主窗口聚焦时的有线 DS5 / XInput 手柄导航指令。
-    fn handle_gamepad_action(&mut self, action: GamepadAction, _cx: &mut Context<Self>) {
+    fn handle_gamepad_action(&mut self, action: GamepadAction, cx: &mut Context<Self>) {
         match action {
             GamepadAction::PrevTab => {
                 let idx = ActiveTab::ALL
@@ -489,18 +539,358 @@ impl AtlasApp {
                     self.state.selected_item_id = None;
                 } else if self.state.show_timeline_modal {
                     self.state.show_timeline_modal = false;
+                } else if self.state.show_save_popover {
+                    self.state.show_save_popover = false;
                 }
             }
             GamepadAction::ActionY => {
-                let next_theme = match self.state.theme {
-                    AppTheme::Parchment => AppTheme::AngelRoom,
-                    AppTheme::AngelRoom => AppTheme::DevilRoom,
-                    AppTheme::DevilRoom => AppTheme::Parchment,
-                };
-                self.state.set_theme(next_theme);
+                self.apply_theme_with_toast(self.state.theme.next(), cx);
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn schedule_toast_autohide(&self, seq: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(4500))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.state.toast_seq == seq && view.state.global_toast.is_some() {
+                    view.state.dismiss_toast();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn show_toast(
+        &mut self,
+        ok: bool,
+        msg: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.push_toast(ok, msg);
+        let seq = self.state.toast_seq;
+        self.schedule_toast_autohide(seq, cx);
+    }
+
+    fn apply_theme_with_toast(&mut self, theme: AppTheme, cx: &mut Context<Self>) {
+        if self.state.theme == theme {
+            return;
+        }
+        self.state.set_theme(theme);
+        let seq = self.state.toast_seq;
+        self.schedule_toast_autohide(seq, cx);
+    }
+
+    fn apply_nav_layout_with_toast(&mut self, layout: NavLayout, cx: &mut Context<Self>) {
+        if self.state.nav_layout == layout {
+            return;
+        }
+        self.state.set_nav_layout(layout);
+        let seq = self.state.toast_seq;
+        self.schedule_toast_autohide(seq, cx);
+    }
+
+    pub(crate) fn trigger_mod_install_or_update(&mut self, cx: &mut Context<Self>) {
+        if self.state.mod_busy_action.is_some() {
+            return;
+        }
+        let is_update = self.state.mod_env.mod_installed;
+        self.state.mod_busy_action = Some(if is_update {
+            "正在更新游戏内原生 HUD 模组...".into()
+        } else {
+            "正在安装游戏内原生 HUD 模组...".into()
+        });
+        cx.notify();
+
+        let report_opt = self.state.report.clone();
+        let catalog = self.state.catalog.clone();
+        let pinned = self.state.pinned_goal_labels_for_mod();
+
+        cx.spawn(async move |this, cx| {
+            let (new_env, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let src = bundled_mod_source_dir();
+                    let env0 = inspect_mod_environment(src.as_deref());
+                    let Some(src_dir) = src else {
+                        return (
+                            env0,
+                            Err("未找到随包内置的 mods/isaac_atlas_hud 模组源码目录。".to_string()),
+                        );
+                    };
+                    let Some(game_dir) = env0.game_dir.clone() else {
+                        return (
+                            env0,
+                            Err("未自动探测到 Steam《以撒的结合》安装目录，请先启动一次游戏后再试。"
+                                .to_string()),
+                        );
+                    };
+                    match install_or_update_hud_mod(&src_dir, &game_dir) {
+                        Ok(dst) => {
+                            if let Some(rep) = report_opt.as_ref() {
+                                let _ = sync_save_snapshot_to_mod(&game_dir, rep, &catalog, &pinned);
+                            }
+                            let env1 = inspect_mod_environment(Some(&src_dir));
+                            let ver = env1
+                                .mod_installed_version
+                                .as_deref()
+                                .unwrap_or("0.5.0")
+                                .to_string();
+                            let mcm_tip = if env1.mcm_installed {
+                                "已检测到前置 MCM (2494192799)，进游戏按 L 键即可调整 HUD。"
+                            } else {
+                                "提示：推荐订阅前置 MCM (2494192799) 以便在游戏内自由调整 HUD。"
+                            };
+                            let ok_msg = format!(
+                                "已安装/更新原生 HUD 模组 v{ver} 至 {}。{mcm_tip}",
+                                dst.display()
+                            );
+                            (env1, Ok(ok_msg))
+                        }
+                        Err(e) => (env0, Err(format!("安装原生 HUD 模组失败：{e}"))),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.state.mod_busy_action = None;
+                view.state.mod_env = new_env;
+                match result {
+                    Ok(msg) => {
+                        view.state.status_message = msg.clone();
+                        view.state.mod_action_feedback = Some((true, msg.clone()));
+                        view.show_toast(true, msg, cx);
+                    }
+                    Err(err) => {
+                        view.state.mod_action_feedback = Some((false, err.clone()));
+                        view.show_toast(false, err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_mod_sync(&mut self, cx: &mut Context<Self>) {
+        if self.state.mod_busy_action.is_some() {
+            return;
+        }
+        let Some(report) = self.state.report.clone() else {
+            let msg = "请先加载一份本机存档再同步缺口。".to_string();
+            self.state.mod_action_feedback = Some((false, msg.clone()));
+            self.show_toast(false, msg, cx);
+            cx.notify();
+            return;
+        };
+        self.state.mod_busy_action = Some("正在同步当前存档缺口至游戏内原生 HUD...".into());
+        cx.notify();
+
+        let catalog = self.state.catalog.clone();
+        let pinned = self.state.pinned_goal_labels_for_mod();
+        let pinned_len = pinned.len();
+
+        cx.spawn(async move |this, cx| {
+            let (new_env, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let src = bundled_mod_source_dir();
+                    let env0 = inspect_mod_environment(src.as_deref());
+                    let Some(game_dir) = env0.game_dir.clone() else {
+                        return (env0, Err("未探测到游戏安装目录。".to_string()));
+                    };
+                    if !env0.mod_installed {
+                        return (
+                            env0,
+                            Err("请先点击「一键安装原生 HUD 模组」。".to_string()),
+                        );
+                    }
+                    match sync_save_snapshot_to_mod(&game_dir, &report, &catalog, &pinned) {
+                        Ok(_) => {
+                            let env1 = inspect_mod_environment(src.as_deref());
+                            (
+                                env1,
+                                Ok(format!(
+                                    "已将当前存档缺失红标、已收集图鉴与 {pinned_len} 个置顶目标同步至游戏内原生 HUD。"
+                                )),
+                            )
+                        }
+                        Err(e) => (env0, Err(format!("同步存档缺口失败：{e}"))),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.state.mod_busy_action = None;
+                view.state.mod_env = new_env;
+                match result {
+                    Ok(msg) => {
+                        view.state.status_message = msg.clone();
+                        view.state.mod_action_feedback = Some((true, msg.clone()));
+                        view.show_toast(true, msg, cx);
+                    }
+                    Err(err) => {
+                        view.state.mod_action_feedback = Some((false, err.clone()));
+                        view.show_toast(false, err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_mod_import_runs(&mut self, cx: &mut Context<Self>) {
+        if self.state.mod_busy_action.is_some() {
+            return;
+        }
+        self.state.mod_busy_action = Some("正在扫描 Mod 存档与游戏日志导入战史...".into());
+        cx.notify();
+
+        let game_dir_opt = self.state.mod_env.game_dir.clone();
+        let log_path_opt = self.state.radar_tracker.log_path.clone();
+        let catalog = self.state.catalog.clone();
+        let report_opt = self.state.report.clone();
+
+        cx.spawn(async move |this, cx| {
+            let incoming = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    if let Some(gd) = game_dir_opt.as_deref() {
+                        out.extend(collect_mod_saved_runs(gd, &catalog, report_opt.as_ref()));
+                    }
+                    if let Some(lp) = log_path_opt.as_deref() {
+                        if let Some(tail) = read_file_tail_utf8(lp, 512 * 1024) {
+                            out.extend(extract_lua_run_records_from_log(
+                                &tail,
+                                &catalog,
+                                report_opt.as_ref(),
+                            ));
+                        }
+                    }
+                    out
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.state.mod_busy_action = None;
+                let added = view.state.apply_incoming_run_records(incoming);
+                let msg = if added == 0 {
+                    format!(
+                        "扫描完成：当前战史库共 {} 局，暂无新增待导入对局。",
+                        view.state.run_history.len()
+                    )
+                } else {
+                    format!("成功导入 {added} 局完整战史，请前往「06 对局战史」查看总结表。")
+                };
+                view.state.status_message = msg.clone();
+                view.state.mod_action_feedback = Some((true, msg.clone()));
+                view.show_toast(true, msg, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_mod_uninstall(&mut self, cx: &mut Context<Self>) {
+        if self.state.mod_busy_action.is_some() {
+            return;
+        }
+        self.state.mod_busy_action = Some("正在安全卸载原生 HUD 模组...".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (new_env, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let src = bundled_mod_source_dir();
+                    let env0 = inspect_mod_environment(src.as_deref());
+                    let Some(game_dir) = env0.game_dir.clone() else {
+                        return (env0, Err("未探测到游戏安装目录。".to_string()));
+                    };
+                    match uninstall_hud_mod(&game_dir) {
+                        Ok(()) => {
+                            let env1 = inspect_mod_environment(src.as_deref());
+                            (
+                                env1,
+                                Ok("已卸载 IsaacAtlas 原生 HUD 模组（不会影响其他 Mod 与历史战史数据）。"
+                                    .to_string()),
+                            )
+                        }
+                        Err(e) => (env0, Err(format!("卸载失败：{e}"))),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.state.mod_busy_action = None;
+                view.state.mod_env = new_env;
+                match result {
+                    Ok(msg) => {
+                        view.state.status_message = msg.clone();
+                        view.state.mod_action_feedback = Some((true, msg.clone()));
+                        view.show_toast(true, msg, cx);
+                    }
+                    Err(err) => {
+                        view.state.mod_action_feedback = Some((false, err.clone()));
+                        view.show_toast(false, err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_export_run_summary_png(&mut self, cx: &mut Context<Self>) {
+        if self.state.run_export_busy {
+            return;
+        }
+        let Some((input, out_path)) = self.state.build_selected_run_summary_card_input() else {
+            let msg = "暂无可导出的对局战史记录。".to_string();
+            self.state.run_export_status = Some((false, msg.clone(), None));
+            self.show_toast(false, msg, cx);
+            cx.notify();
+            return;
+        };
+        self.state.run_export_busy = true;
+        self.state.run_export_status = Some((
+            true,
+            "正在后台渲染高清对局总结长图 PNG，请稍候...".into(),
+            None,
+        ));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { render_run_summary_card_png(&input, &out_path) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.state.run_export_busy = false;
+                match res {
+                    Ok(saved) => {
+                        let msg = format!("已导出对局总结长图 PNG：{}", saved.display());
+                        view.state.status_message = msg.clone();
+                        view.state.run_export_status = Some((true, msg.clone(), Some(saved)));
+                        view.show_toast(true, msg, cx);
+                    }
+                    Err(e) => {
+                        let msg = format!("导出对局总结图失败：{e}");
+                        view.state.run_export_status = Some((false, msg.clone(), None));
+                        view.show_toast(false, msg, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn trigger_update_script(&mut self, action: &'static str, cx: &mut Context<Self>) {
@@ -803,45 +1193,89 @@ impl AtlasApp {
             .border_r_1()
             .border_color(p.border)
             .child(
-                // 品牌头部
-                div()
-                    .px(px(18.))
-                    .pt(px(18.))
-                    .pb(px(14.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .border_b_1()
-                    .border_color(p.border)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(11.))
-                            .child(
-                                div()
-                                    .w(px(38.))
-                                    .h(px(38.))
-                                    .flex_shrink_0()
-                                    .rounded(px(10.))
-                                    .shadow(p.card_shadows())
-                                    .overflow_hidden()
-                                    .child(
-                                        img(self.app_icon.clone())
-                                            .w(px(38.))
-                                            .h(px(38.))
-                                            .object_fit(ObjectFit::Contain),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text)
-                                    .child("IsaacAtlas"),
-                            ),
-                    ),
+                // 品牌头部（含当前主题真实原版门扉微章）
+                {
+                    let lore = theme_art::theme_lore(current_theme);
+                    let hdr_door = self.theme_art.door_for(current_theme);
+                    div()
+                        .relative()
+                        .px(px(18.))
+                        .pt(px(18.))
+                        .pb(px(14.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .border_b_1()
+                        .border_color(p.border_strong)
+                        .child(motion::vektor_top_rim(0.0, p.comet_accent, 0.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .child(
+                                            div()
+                                                .w(px(36.))
+                                                .h(px(36.))
+                                                .flex_shrink_0()
+                                                .rounded(px(10.))
+                                                .border_1()
+                                                .border_color(p.border_strong)
+                                                .shadow(p.card_shadows())
+                                                .overflow_hidden()
+                                                .child(
+                                                    img(self.app_icon.clone())
+                                                        .w(px(36.))
+                                                        .h(px(36.))
+                                                        .object_fit(ObjectFit::Contain),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_lg()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(p.text)
+                                                        .child("IsaacAtlas"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.text_muted)
+                                                        .child(lore.room_badge_zh),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(28.))
+                                        .h(px(28.))
+                                        .flex_shrink_0()
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(lore.banner_border)
+                                        .overflow_hidden()
+                                        .child(
+                                            img(hdr_door)
+                                                .w(px(28.))
+                                                .h(px(28.))
+                                                .object_fit(ObjectFit::Cover),
+                                        ),
+                                ),
+                        )
+                },
             )
             // 可滚动导航与账号槽位区
             .child(
@@ -1154,15 +1588,11 @@ impl AtlasApp {
                             })),
                     ),
             )
-            // 底部：房间门扉视觉徽章卡 + Apple 分段主题切换器
+            // 底部：房间门扉视觉徽章卡 + 四主题 2×2 磨砂胶囊切换器
             .child({
                 let lore = theme_art::theme_lore(current_theme);
                 let door_img = self.theme_art.door_for(current_theme);
-                let next_theme = match current_theme {
-                    AppTheme::Parchment => AppTheme::AngelRoom,
-                    AppTheme::AngelRoom => AppTheme::DevilRoom,
-                    AppTheme::DevilRoom => AppTheme::Parchment,
-                };
+                let next_theme = current_theme.next();
                 div()
                     .px(px(12.))
                     .py(px(10.))
@@ -1171,7 +1601,7 @@ impl AtlasApp {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    // 房间门扉插画小卡（点击快捷切换下一个房间）
+                    // 房间门扉插画小卡（点击快捷循环切换四套主题）
                     .child(
                         div()
                             .id("sidebar-room-portal")
@@ -1185,7 +1615,7 @@ impl AtlasApp {
                             .hover(|s| s.bg(p.card_hover))
                             .active(|s| s.bg(p.card_active))
                             .on_click(cx.listener(move |this, _, _w, cx| {
-                                this.state.set_theme(next_theme);
+                                this.apply_theme_with_toast(next_theme, cx);
                                 cx.notify();
                             }))
                             .flex()
@@ -1194,8 +1624,8 @@ impl AtlasApp {
                             .gap(px(9.))
                             .child(
                                 div()
-                                    .w(px(50.))
-                                    .h(px(50.))
+                                    .w(px(44.))
+                                    .h(px(44.))
                                     .flex_shrink_0()
                                     .rounded(px(9.))
                                     .overflow_hidden()
@@ -1203,8 +1633,8 @@ impl AtlasApp {
                                     .border_color(lore.banner_border)
                                     .child(
                                         img(door_img)
-                                            .w(px(50.))
-                                            .h(px(50.))
+                                            .w(px(44.))
+                                            .h(px(44.))
                                             .object_fit(ObjectFit::Cover),
                                     ),
                             )
@@ -1214,7 +1644,7 @@ impl AtlasApp {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.))
+                                    .gap(px(2.))
                                     .child(
                                         div()
                                             .text_xs()
@@ -1232,52 +1662,79 @@ impl AtlasApp {
                                     ),
                             ),
                     )
-                    // 分段切换轨道
+                    // 2×2 四主题磨砂紧凑胶囊网格
                     .child(
                         div()
                             .flex()
-                            .flex_row()
-                            .p(px(3.))
-                            .gap(px(3.))
+                            .flex_col()
+                            .gap(px(4.))
+                            .p(px(4.))
                             .rounded(px(10.))
                             .bg(p.card_alt)
                             .border_1()
                             .border_color(p.border)
-                            .children(AppTheme::ALL.into_iter().map(|theme| {
-                                let active = theme == current_theme;
+                            .children(AppTheme::ALL.chunks(2).map(|pair| {
                                 div()
-                                    .id(SharedString::from(format!("theme-{}", theme.as_str())))
-                                    .flex_1()
-                                    .cursor_pointer()
-                                    .py(px(6.))
-                                    .rounded(px(7.))
                                     .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_weight(if active {
-                                        FontWeight::BOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .bg(if active { p.card } else { rgba(0x00000000) })
-                                    .text_color(if active {
-                                        p.text
-                                    } else {
-                                        p.text_secondary
-                                    })
-                                    .when(active, |s| {
-                                        s.shadow(p.card_shadows())
-                                            .border_1()
-                                            .border_color(p.hairline)
-                                    })
-                                    .hover(|s| if active { s } else { s.bg(p.card_hover) })
-                                    .active(|s| s.bg(p.card_active))
-                                    .on_click(cx.listener(move |this, _, _w, cx| {
-                                        this.state.set_theme(theme);
-                                        cx.notify();
+                                    .flex_row()
+                                    .gap(px(4.))
+                                    .children(pair.iter().copied().map(|theme| {
+                                        let active = theme == current_theme;
+                                        let dot_color = theme_dot_color(theme);
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "theme-{}",
+                                                theme.as_str()
+                                            )))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .cursor_pointer()
+                                            .px(px(7.))
+                                            .py(px(5.))
+                                            .rounded(px(7.))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(5.))
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .bg(if active { p.card } else { rgba(0x00000000) })
+                                            .text_color(if active {
+                                                p.text
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .when(active, |s| {
+                                                s.shadow(p.card_shadows())
+                                                    .border_1()
+                                                    .border_color(p.border_strong)
+                                            })
+                                            .hover(|s| if active { s } else { s.bg(p.card_hover) })
+                                            .active(|s| s.bg(p.card_active))
+                                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                                this.apply_theme_with_toast(theme, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(6.))
+                                                    .h(px(6.))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(999.))
+                                                    .bg(dot_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .child(theme.label_zh()),
+                                            )
                                     }))
-                                    .child(theme.label_zh())
                             })),
                     )
             })
@@ -1393,23 +1850,6 @@ impl AtlasApp {
                         ))
                     })
                     .child(self.topbar_action_btn(
-                        "top-hud-mod",
-                        if self.state.mod_env.mod_installed {
-                            "原生 HUD 已就绪"
-                        } else {
-                            "安装原生 HUD"
-                        },
-                        false,
-                        false,
-                        p,
-                        cx,
-                        |this, cx| {
-                            this.state.active_tab = ActiveTab::Settings;
-                            this.state.bump_motion();
-                            cx.notify();
-                        },
-                    ))
-                    .child(self.topbar_action_btn(
                         "top-update-catalog",
                         if running == Some("catalog") {
                             "更新资料中..."
@@ -1431,6 +1871,655 @@ impl AtlasApp {
                         cx,
                         |this, cx| this.open_file_picker(cx),
                     )),
+            )
+    }
+
+    /// 全局顶部悬浮胶囊导航栏（`NavLayout::TopCapsule` 模式：隐藏左侧栏，释放 100% 视口宽度）。
+    fn render_top_capsule_dock(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab = self.state.active_tab;
+        let current_theme = self.state.theme;
+        let next_theme = current_theme.next();
+        let current_lore = theme_art::theme_lore(current_theme);
+        let current_door = self.theme_art.door_for(current_theme);
+        let save_name = self
+            .state
+            .active_save_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| "选择存档".to_string());
+        let save_dot_color = match self.state.active_save_source {
+            Some(SaveSource::SteamCloudLocalCopy) => p.info,
+            Some(SaveSource::LocalNoCloud) => p.success,
+            Some(SaveSource::ExternalImported) => p.warning,
+            None => p.text_muted,
+        };
+        let popover_open = self.state.show_save_popover;
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.))
+            .py(px(10.))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(14.))
+                    .py(px(7.))
+                    .rounded(px(999.))
+                    .bg(p.topbar)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow(p.card_shadows())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 999.0))
+                    // 左侧品牌标识（24×24 图标 + IsaacAtlas）
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .flex_shrink_0()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .overflow_hidden()
+                                    .child(
+                                        img(self.app_icon.clone())
+                                            .w(px(24.))
+                                            .h(px(24.))
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .whitespace_nowrap()
+                                    .child("IsaacAtlas"),
+                            ),
+                    )
+                    // 中央 8 个主标签页紧凑胶囊（内嵌磨砂托盘）
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.))
+                            .children(ActiveTab::ALL.into_iter().map(|tab| {
+                                let selected = tab == active_tab;
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "capsule-tab-{}",
+                                        tab.badge_code()
+                                    )))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .px(px(11.))
+                                    .py(px(5.))
+                                    .rounded(px(999.))
+                                    .bg(if selected {
+                                        p.accent
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .when(selected, |s| s.shadow(p.card_shadows()))
+                                    .text_xs()
+                                    .font_weight(if selected {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if selected {
+                                        p.on_accent
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .hover(|s| {
+                                        if selected {
+                                            s.bg(p.accent_hover)
+                                        } else {
+                                            s.bg(p.card_hover).text_color(p.text)
+                                        }
+                                    })
+                                    .active(|s| {
+                                        if selected {
+                                            s.bg(p.accent_hover)
+                                        } else {
+                                            s.bg(p.card_active)
+                                        }
+                                    })
+                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                        if this.state.active_tab != tab {
+                                            this.state.active_tab = tab;
+                                            this.state.bump_motion();
+                                        }
+                                        this.state.selected_item_id = None;
+                                        this.state.show_save_popover = false;
+                                        cx.notify();
+                                    }))
+                                    .child(tab.label_zh())
+                            })),
+                    )
+                    // 右侧：主题真实房门循环胶囊 + 当前存档下拉触发胶囊
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .when_some(self.state.gamepad_kind, |el, gk| {
+                                el.child(motion::vektor_status_pill(
+                                    gk.label_zh(),
+                                    p.success,
+                                    p.success_soft,
+                                    p.success,
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .id("capsule-theme-next")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .pl(px(4.))
+                                    .pr(px(10.))
+                                    .py(px(3.))
+                                    .rounded(px(999.))
+                                    .bg(p.card)
+                                    .border_1()
+                                    .border_color(current_lore.banner_border)
+                                    .shadow(p.card_shadows())
+                                    .hover(|s| s.bg(p.card_hover).border_color(p.accent))
+                                    .active(|s| s.bg(p.card_active))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                        this.apply_theme_with_toast(next_theme, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(20.))
+                                            .h(px(20.))
+                                            .flex_shrink_0()
+                                            .rounded(px(999.))
+                                            .border_1()
+                                            .border_color(current_lore.banner_border)
+                                            .overflow_hidden()
+                                            .child(
+                                                img(current_door)
+                                                    .w(px(20.))
+                                                    .h(px(20.))
+                                                    .object_fit(ObjectFit::Cover),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded(px(999.))
+                                            .bg(theme_dot_color(current_theme)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child(current_theme.label_zh()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("capsule-save-trigger")
+                                    .flex_shrink_0()
+                                    .max_w(px(210.))
+                                    .cursor_pointer()
+                                    .px(px(11.))
+                                    .py(px(5.))
+                                    .rounded(px(999.))
+                                    .bg(if popover_open { p.accent_soft } else { p.card })
+                                    .border_1()
+                                    .border_color(if popover_open {
+                                        p.accent
+                                    } else {
+                                        p.border_strong
+                                    })
+                                    .shadow(p.card_shadows())
+                                    .hover(|s| s.bg(p.card_hover).border_color(p.accent))
+                                    .active(|s| s.bg(p.card_active))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .on_click(cx.listener(|this, _, _w, cx| {
+                                        this.state.show_save_popover = !this.state.show_save_popover;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(7.))
+                                            .h(px(7.))
+                                            .flex_shrink_0()
+                                            .rounded(px(999.))
+                                            .bg(save_dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(save_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(if popover_open { "▴" } else { "▾" }),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    /// 顶部胶囊栏右侧展开的磨砂玻璃存档下拉浮层（点击空白背景关闭）。
+    fn render_save_popover_overlay(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let accounts = self.state.discovery.accounts.clone();
+        let active_path = self.state.active_save_path.clone();
+        let can_return_local = self.state.active_save_source == Some(SaveSource::ExternalImported)
+            && (self.state.prefs.last_save_path.is_some()
+                || !self.state.discovery.accounts.is_empty());
+
+        div()
+            .id("save-popover-backdrop")
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _, _w, cx| {
+                this.state.show_save_popover = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("save-popover-panel")
+                    .absolute()
+                    .top(px(62.))
+                    .right(px(20.))
+                    .w(px(344.))
+                    .max_h(px(520.))
+                    .rounded(px(16.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow(p.modal_shadows())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 16.0))
+                    // 浮层头部
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .py(px(11.))
+                            .bg(p.topbar)
+                            .border_b_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child(format!("本机存档切换 ({})", accounts.len())),
+                            )
+                            .child(
+                                div()
+                                    .id("popover-rescan")
+                                    .cursor_pointer()
+                                    .px(px(9.))
+                                    .py(px(3.))
+                                    .rounded(px(999.))
+                                    .bg(p.card)
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.accent)
+                                    .hover(|s| s.bg(p.accent_soft).border_color(p.accent))
+                                    .active(|s| s.bg(p.card_active))
+                                    .on_click(cx.listener(|this, _, _w, cx| {
+                                        this.state.rescan_local_accounts();
+                                        let msg = this.state.status_message.clone();
+                                        this.show_toast(true, msg, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("重新扫描本机存档"),
+                            ),
+                    )
+                    // 账号与 1-3 槽位列表
+                    .child(
+                        div()
+                            .id("save-popover-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p(px(12.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .when(accounts.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .p(px(12.))
+                                        .rounded(px(10.))
+                                        .bg(p.card_alt)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child("未自动发现 Steam/本地存档目录，可点击下方「导入外部 DAT 存档」或直接拖入 .dat 文件。"),
+                                )
+                            })
+                            .children(accounts.into_iter().enumerate().map(|(aidx, acc)| {
+                                let source_badge = match acc.source {
+                                    SaveSource::SteamCloudLocalCopy => ("云副本", p.info, p.info_soft),
+                                    SaveSource::LocalNoCloud => ("本地档", p.success, p.success_soft),
+                                    SaveSource::ExternalImported => ("导入", p.warning, p.warning_soft),
+                                };
+                                div()
+                                    .rounded(px(10.))
+                                    .bg(p.card_alt)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .p(px(9.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(acc.label.clone()),
+                                            )
+                                            .child(pill(source_badge.0, source_badge.1, source_badge.2)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.))
+                                            .children(acc.slots.into_iter().map(|slot| {
+                                                let is_active = active_path.as_deref()
+                                                    == Some(slot.path.as_path());
+                                                let slot_path = slot.path.clone();
+                                                let slot_source = slot.source;
+                                                let slot_acc_id = acc.id.clone();
+                                                let slot_num = slot.slot;
+                                                let exists = slot.exists;
+                                                let size_text = slot
+                                                    .file_size
+                                                    .map(|sz| format!("{:.1} KB", sz as f64 / 1024.0))
+                                                    .unwrap_or_else(|| "空槽位".into());
+
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "popover-slot-{aidx}-{slot_num}"
+                                                    )))
+                                                    .cursor(if exists {
+                                                        CursorStyle::PointingHand
+                                                    } else {
+                                                        CursorStyle::Arrow
+                                                    })
+                                                    .px(px(9.))
+                                                    .py(px(6.))
+                                                    .rounded(px(7.))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .bg(if is_active {
+                                                        p.accent_soft
+                                                    } else {
+                                                        p.card
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_active {
+                                                        p.accent
+                                                    } else {
+                                                        p.border
+                                                    })
+                                                    .when(exists, |s| {
+                                                        s.hover(|h| {
+                                                            h.bg(p.card_hover)
+                                                                .border_color(p.accent)
+                                                        })
+                                                        .active(|h| h.bg(p.card_active))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _w, cx| {
+                                                                this.state.load_save_file(
+                                                                    &slot_path,
+                                                                    slot_source,
+                                                                    Some(slot_acc_id.clone()),
+                                                                    Some(slot_num),
+                                                                );
+                                                                this.state.show_save_popover = false;
+                                                                this.state.active_tab =
+                                                                    ActiveTab::Overview;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(if is_active {
+                                                                FontWeight::BOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(if exists {
+                                                                p.text
+                                                            } else {
+                                                                p.text_muted
+                                                            })
+                                                            .child(format!("存档槽 {slot_num}")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(if is_active {
+                                                                p.accent
+                                                            } else {
+                                                                p.text_muted
+                                                            })
+                                                            .child(size_text),
+                                                    )
+                                            })),
+                                    )
+                            })),
+                    )
+                    // 底部操作按钮区
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .py(px(10.))
+                            .bg(p.topbar)
+                            .border_t_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("popover-import-dat")
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .py(px(7.))
+                                    .rounded(px(9.))
+                                    .bg(p.accent)
+                                    .hover(|s| s.bg(p.accent_hover))
+                                    .active(|s| s.bg(p.accent_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.on_accent)
+                                    .on_click(cx.listener(|this, _, _w, cx| {
+                                        this.state.show_save_popover = false;
+                                        this.open_file_picker(cx);
+                                    }))
+                                    .child("导入外部 DAT 存档"),
+                            )
+                            .when(can_return_local, |el| {
+                                el.child(
+                                    div()
+                                        .id("popover-return-local")
+                                        .cursor_pointer()
+                                        .w_full()
+                                        .py(px(6.))
+                                        .rounded(px(9.))
+                                        .bg(p.card)
+                                        .border_1()
+                                        .border_color(p.border_strong)
+                                        .hover(|s| s.bg(p.accent_soft).border_color(p.accent))
+                                        .active(|s| s.bg(p.card_active))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.accent)
+                                        .on_click(cx.listener(|this, _, _w, cx| {
+                                            this.state.show_save_popover = false;
+                                            this.state.return_to_local_save();
+                                            cx.notify();
+                                        }))
+                                        .child("返回本机存档"),
+                                )
+                            }),
+                    ),
+            )
+    }
+
+    /// 全局顶部居中磨砂浮层 Toast 通知条（4.5s 自动收起，支持手动点击 ✕ 关闭）。
+    fn render_global_toast(
+        &self,
+        ok: bool,
+        msg: String,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dot_color = if ok { p.success } else { p.danger };
+        let border_col = if ok { p.success } else { p.danger };
+
+        div()
+            .absolute()
+            .top(px(72.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .px(px(24.))
+            .child(
+                div()
+                    .id("global-toast-card")
+                    .max_w(px(620.))
+                    .px(px(14.))
+                    .py(px(9.))
+                    .rounded(px(999.))
+                    .bg(p.topbar)
+                    .border_1()
+                    .border_color(border_col)
+                    .shadow(p.modal_shadows())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .flex_shrink_0()
+                            .rounded(px(999.))
+                            .bg(dot_color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(msg),
+                    )
+                    .child(
+                        div()
+                            .id("global-toast-close")
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded(px(999.))
+                            .bg(p.card_alt)
+                            .hover(|s| s.bg(p.card_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .on_click(cx.listener(|this, _, _w, cx| {
+                                this.state.dismiss_toast();
+                                cx.notify();
+                            }))
+                            .child("✕"),
+                    ),
             )
     }
 
@@ -1536,7 +2625,7 @@ impl AtlasApp {
             .rounded(px(16.))
             .bg(p.card)
             .border_1()
-            .border_color(p.border)
+            .border_color(p.border_strong)
             .shadow(p.card_shadows())
             .flex()
             .flex_col()
@@ -1671,9 +2760,8 @@ impl AtlasApp {
                     .or_else(|| rec.targets.first().cloned());
 
                 let char_portrait: Option<AnyElement> = char_id
-                    .and_then(|cid| self.state.char_icon_path_for(cid))
-                    .cloned()
-                    .map(|path| {
+                    .and_then(|cid| self.state.char_image(cid))
+                    .map(|image| {
                         div()
                             .w(px(48.))
                             .h(px(48.))
@@ -1685,14 +2773,13 @@ impl AtlasApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(img(path).w(px(40.)).h(px(40.)).object_fit(ObjectFit::Contain))
+                            .child(img(image).w(px(40.)).h(px(40.)).object_fit(ObjectFit::Contain))
                             .into_any_element()
                     });
 
                 let boss_portrait: Option<AnyElement> = primary_mark
-                    .and_then(|mk| self.state.boss_icon_path_for(mk))
-                    .cloned()
-                    .map(|path| {
+                    .and_then(|mk| self.state.boss_image(mk))
+                    .map(|image| {
                         div()
                             .w(px(48.))
                             .h(px(48.))
@@ -1704,7 +2791,7 @@ impl AtlasApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(img(path).w(px(40.)).h(px(40.)).object_fit(ObjectFit::Contain))
+                            .child(img(image).w(px(40.)).h(px(40.)).object_fit(ObjectFit::Contain))
                             .into_any_element()
                     });
                 let has_both_portraits = char_portrait.is_some() && boss_portrait.is_some();
@@ -1712,41 +2799,42 @@ impl AtlasApp {
                 let reward_el: AnyElement = if let Some(t) = reward_target {
                     let (q_fg, q_bg) = p.quality_colors(t.reward_quality);
                     let item_id = t.reward_item_id;
-                    let icon_box: Option<AnyElement> = if let Some(iid) = item_id {
-                        self.state.icon_path_for(iid).cloned().map(|path| {
-                            div()
-                                .w(px(36.))
-                                .h(px(36.))
-                                .flex_shrink_0()
-                                .rounded(px(8.))
-                                .bg(p.card)
-                                .border_1()
-                                .border_color(p.border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(img(path).w(px(28.)).h(px(28.)).object_fit(ObjectFit::Contain))
-                                .into_any_element()
+                    let resolved_img: Option<Arc<Image>> = item_id
+                        .and_then(|iid| self.state.item_image(iid))
+                        .or_else(|| {
+                            t.reward_character_id
+                                .and_then(|rcid| self.state.char_image(rcid))
                         })
-                    } else if let Some(rcid) = t.reward_character_id {
-                        self.state.char_icon_path_for(rcid).cloned().map(|path| {
-                            div()
-                                .w(px(36.))
-                                .h(px(36.))
-                                .flex_shrink_0()
-                                .rounded(px(8.))
-                                .bg(p.card)
-                                .border_1()
-                                .border_color(p.border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(img(path).w(px(28.)).h(px(28.)).object_fit(ObjectFit::Contain))
-                                .into_any_element()
+                        .or_else(|| {
+                            t.achievement_id.and_then(|aid| {
+                                self.state
+                                    .catalog
+                                    .unlockables
+                                    .iter()
+                                    .find(|u| u.achievement_id == Some(aid))
+                                    .and_then(|u| {
+                                        self.state
+                                            .unlockable_image(&u.id, u.category, u.numeric_id)
+                                    })
+                            })
                         })
-                    } else {
-                        None
-                    };
+                        .or_else(|| t.mark_kind.and_then(|mk| self.state.boss_image(mk)))
+                        .or_else(|| char_id.and_then(|cid| self.state.char_image(cid)));
+                    let icon_box: Option<AnyElement> = resolved_img.map(|image| {
+                        div()
+                            .w(px(36.))
+                            .h(px(36.))
+                            .flex_shrink_0()
+                            .rounded(px(8.))
+                            .bg(p.card)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(img(image).w(px(28.)).h(px(28.)).object_fit(ObjectFit::Contain))
+                            .into_any_element()
+                    });
 
                     div()
                         .id("ov-spotlight-reward")
@@ -1826,7 +2914,7 @@ impl AtlasApp {
                     .rounded(px(16.))
                     .bg(p.card)
                     .border_1()
-                    .border_color(p.border)
+                    .border_color(p.border_strong)
                     .shadow(p.card_shadows())
                     .flex()
                     .flex_col()
@@ -2053,7 +3141,7 @@ impl AtlasApp {
             .rounded(px(16.))
             .bg(p.card)
             .border_1()
-            .border_color(p.border)
+            .border_color(p.border_strong)
             .shadow(p.card_shadows())
             .flex()
             .flex_col()
@@ -2167,7 +3255,7 @@ impl AtlasApp {
                 .rounded(px(16.))
                 .bg(p.card)
                 .border_1()
-                .border_color(p.border)
+                .border_color(p.border_strong)
                 .shadow(p.card_shadows())
                 .flex()
                 .flex_col()
@@ -2218,42 +3306,83 @@ impl AtlasApp {
                         .flex_row()
                         .gap(px(10.))
                         .children(pair.into_iter().enumerate().map(|(cidx, rec)| {
-                            let first_target = rec.targets.iter().find(|t| t.reward_item_id.is_some()).cloned();
+                            let first_target = rec
+                                .targets
+                                .iter()
+                                .find(|t| t.reward_item_id.is_some())
+                                .or_else(|| rec.targets.iter().find(|t| t.reward_character_id.is_some()))
+                                .or_else(|| rec.targets.first())
+                                .cloned();
                             let item_id = first_target.as_ref().and_then(|t| t.reward_item_id);
                             let (q_fg, q_bg) = p.quality_colors(first_target.as_ref().and_then(|t| t.reward_quality));
-                            let icon_el: AnyElement = if let Some(iid) = item_id {
-                                if let Some(path) = self.state.icon_path_for(iid).cloned() {
-                                    div()
-                                        .w(px(42.))
-                                        .h(px(42.))
-                                        .flex_shrink_0()
-                                        .rounded(px(10.))
-                                        .bg(p.card)
-                                        .border_1()
-                                        .border_color(p.border)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(img(path).w(px(34.)).h(px(34.)).object_fit(ObjectFit::Contain))
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .w(px(42.))
-                                        .h(px(42.))
-                                        .flex_shrink_0()
-                                        .rounded(px(10.))
-                                        .bg(q_bg)
-                                        .border_1()
-                                        .border_color(p.border_strong)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(q_fg)
-                                        .child(format!("C{iid}"))
-                                        .into_any_element()
-                                }
+                            let resolved_img: Option<Arc<Image>> = item_id
+                                .and_then(|iid| self.state.item_image(iid))
+                                .or_else(|| {
+                                    first_target
+                                        .as_ref()
+                                        .and_then(|t| t.reward_character_id)
+                                        .and_then(|cid| self.state.char_image(cid))
+                                })
+                                .or_else(|| {
+                                    first_target
+                                        .as_ref()
+                                        .and_then(|t| t.achievement_id)
+                                        .and_then(|aid| {
+                                            self.state
+                                                .catalog
+                                                .unlockables
+                                                .iter()
+                                                .find(|u| u.achievement_id == Some(aid))
+                                                .and_then(|u| {
+                                                    self.state.unlockable_image(
+                                                        &u.id,
+                                                        u.category,
+                                                        u.numeric_id,
+                                                    )
+                                                })
+                                        })
+                                })
+                                .or_else(|| {
+                                    first_target
+                                        .as_ref()
+                                        .and_then(|t| t.mark_kind)
+                                        .and_then(|mk| self.state.boss_image(mk))
+                                })
+                                .or_else(|| {
+                                    rec.character_id.and_then(|cid| self.state.char_image(cid))
+                                });
+
+                            let icon_el: AnyElement = if let Some(image) = resolved_img {
+                                div()
+                                    .w(px(42.))
+                                    .h(px(42.))
+                                    .flex_shrink_0()
+                                    .rounded(px(10.))
+                                    .bg(p.card)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(img(image).w(px(34.)).h(px(34.)).object_fit(ObjectFit::Contain))
+                                    .into_any_element()
+                            } else if let Some(iid) = item_id {
+                                div()
+                                    .w(px(42.))
+                                    .h(px(42.))
+                                    .flex_shrink_0()
+                                    .rounded(px(10.))
+                                    .bg(q_bg)
+                                    .border_1()
+                                    .border_color(p.border_strong)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(q_fg)
+                                    .child(format!("C{iid}"))
+                                    .into_any_element()
                             } else {
                                 div()
                                     .w(px(42.))
@@ -2352,137 +3481,10 @@ impl AtlasApp {
         let dead_god_bento = self.render_dead_god_and_counters_bento(p, cx);
         let export_toast = self.state.recap_export_status.clone();
 
-        // 顶部专属房间全景插画横幅
-        let current_theme = self.state.theme;
-        let lore = theme_art::theme_lore(current_theme);
-        let scene_img = self.theme_art.scene_for(current_theme);
-        let room_banner = div()
-            .relative()
-            .w_full()
-            .min_h(px(156.))
-            .rounded(px(16.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(lore.banner_border)
-            .shadow(p.card_shadows())
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(img(scene_img).size_full().object_fit(ObjectFit::Cover)),
-            )
-            .child(theme_art::render_banner_scrim(current_theme))
-            .child(theme_art::render_card_corner_ornament(current_theme))
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .px(px(24.))
-                    .py(px(18.))
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .max_w(px(440.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(pill(lore.room_badge_zh, lore.badge_fg, lore.badge_bg)),
-                            )
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(lore.banner_text)
-                                    .child(lore.room_title_zh),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(lore.banner_subtext)
-                                    .child(lore.room_flavor_zh),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.))
-                            .children(AppTheme::ALL.into_iter().map(|theme| {
-                                let active = theme == current_theme;
-                                let mini_door = self.theme_art.door_for(theme);
-                                div()
-                                    .id(SharedString::from(format!("ov-room-{}", theme.as_str())))
-                                    .cursor_pointer()
-                                    .pl(px(4.))
-                                    .pr(px(11.))
-                                    .py(px(4.))
-                                    .rounded(px(999.))
-                                    .bg(if active { p.accent } else { p.card })
-                                    .border_1()
-                                    .border_color(if active { p.accent } else { p.border_strong })
-                                    .shadow(p.card_shadows())
-                                    .hover(|s| if active { s } else { s.bg(p.card_hover) })
-                                    .active(|s| s.bg(p.card_active))
-                                    .on_click(cx.listener(move |this, _, _w, cx| {
-                                        this.state.set_theme(theme);
-                                        cx.notify();
-                                    }))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .w(px(20.))
-                                            .h(px(20.))
-                                            .rounded(px(999.))
-                                            .overflow_hidden()
-                                            .child(
-                                                img(mini_door)
-                                                    .w(px(20.))
-                                                    .h(px(20.))
-                                                    .object_fit(ObjectFit::Cover),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(if active {
-                                                FontWeight::BOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if active { p.on_accent } else { p.text })
-                                            .child(theme.label_zh()),
-                                    )
-                            })),
-                    ),
-            );
-
         div()
             .flex()
             .flex_col()
             .gap(px(16.))
-            // Row 0：房间全景插画横幅
-            .child(motion::with_bento_entrance(
-                "ov-room-banner",
-                epoch,
-                0,
-                p.comet_accent,
-                16.0,
-                true,
-                room_banner,
-            ))
             // 战绩卡导出反馈条
             .when_some(export_toast, |el, (ok, msg, saved_path)| {
                 let open_dir = saved_path
@@ -2658,12 +3660,12 @@ impl AtlasApp {
                 .into_any_element();
         }
 
-        let filtered = self.state.filtered_items();
-        let total = filtered.len();
+        let all_items = self.state.filtered_items_arc();
+        let total = all_items.len();
         let (page_idx, total_pages) = self.state.clamp_page(total);
         let start = page_idx * self.state.page_size;
         let end = (start + self.state.page_size).min(total);
-        let page_items: Vec<DisplayItem> = filtered[start..end].to_vec();
+        let page_items = &all_items[start..end];
 
         let quality_filter = self.state.quality_filter;
         let state_filter = self.state.state_filter;
@@ -2683,15 +3685,18 @@ impl AtlasApp {
             // 筛选工具栏卡片
             .child(
                 div()
+                    .relative()
+                    .overflow_hidden()
                     .p(px(16.))
                     .rounded(px(14.))
                     .bg(p.card)
                     .border_1()
-                    .border_color(p.border)
+                    .border_color(p.border_strong)
                     .shadow(p.card_shadows())
                     .flex()
                     .flex_col()
                     .gap(px(10.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
                     // 搜索框 + 每页数量 + 重置
                     .child(
                         div()
@@ -3133,7 +4138,7 @@ impl AtlasApp {
         let item_id = item.id;
         let (q_fg, q_bg) = p.quality_colors(item.quality);
 
-        let icon_el: AnyElement = if let Some(path) = self.state.icon_path_for(item.id).cloned() {
+        let icon_el: AnyElement = if let Some(image) = self.state.item_image(item.id) {
             div()
                 .w(px(48.))
                 .h(px(48.))
@@ -3145,7 +4150,7 @@ impl AtlasApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(img(path).w(px(38.)).h(px(38.)).object_fit(ObjectFit::Contain))
+                .child(img(image).w(px(38.)).h(px(38.)).object_fit(ObjectFit::Contain))
                 .into_any_element()
         } else {
             // 缺图占位：优雅展示编号与名称首字
@@ -3436,7 +4441,7 @@ impl AtlasApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (q_fg, q_bg) = p.quality_colors(item.quality);
-        let icon_el: AnyElement = if let Some(path) = self.state.icon_path_for(item.id).cloned() {
+        let icon_el: AnyElement = if let Some(image) = self.state.item_image(item.id) {
             div()
                 .w(px(76.))
                 .h(px(76.))
@@ -3448,7 +4453,7 @@ impl AtlasApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(img(path).w(px(64.)).h(px(64.)).object_fit(ObjectFit::Contain))
+                .child(img(image).w(px(64.)).h(px(64.)).object_fit(ObjectFit::Contain))
                 .into_any_element()
         } else {
             div()
@@ -3504,6 +4509,7 @@ impl AtlasApp {
             .on_click(|_, _, cx| {
                 cx.stop_propagation();
             })
+            .child(motion::vektor_top_rim(0.0, p.comet_accent, 18.0))
                     // 固定头部
                     .child(
                         div()
@@ -4072,11 +5078,13 @@ impl AtlasApp {
             .gap(px(14.))
             .child(
                 div()
+                    .relative()
+                    .overflow_hidden()
                     .p(px(14.))
                     .rounded(px(14.))
                     .bg(p.card)
                     .border_1()
-                    .border_color(p.border)
+                    .border_color(p.border_strong)
                     .shadow(p.card_shadows())
                     .flex()
                     .flex_row()
@@ -4084,6 +5092,7 @@ impl AtlasApp {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
                     .child(
                         div()
                             .flex()
@@ -4130,9 +5139,7 @@ impl AtlasApp {
             )
             // 选中角色置顶详情卡（点击下方任意角色立即在顶部刷新，不再沉底 2000px）
             .when_some(selected_row, |el, (cid, name_zh, name_en, tainted, _u, aid, method, marks, hc)| {
-                let big_avatar: AnyElement = if let Some(path) =
-                    self.state.char_icon_path_for(cid).cloned()
-                {
+                let big_avatar: AnyElement = if let Some(image) = self.state.char_image(cid) {
                     div()
                         .w(px(52.))
                         .h(px(52.))
@@ -4144,7 +5151,7 @@ impl AtlasApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(img(path).w(px(44.)).h(px(44.)).object_fit(ObjectFit::Contain))
+                        .child(img(image).w(px(44.)).h(px(44.)).object_fit(ObjectFit::Contain))
                         .into_any_element()
                 } else {
                     div()
@@ -4260,6 +5267,8 @@ impl AtlasApp {
                                             MarkCompletion::Normal => "普通",
                                             MarkCompletion::NotBeaten => "未完成",
                                         };
+                                        let boss_img = self.state.boss_image(mk);
+                                        let dim = status == MarkCompletion::NotBeaten;
                                         div()
                                             .flex_1()
                                             .min_w_0()
@@ -4268,16 +5277,12 @@ impl AtlasApp {
                                             .rounded(px(8.))
                                             .bg(bg)
                                             .border_1()
-                                            .border_color(if status == MarkCompletion::NotBeaten {
-                                                p.border
-                                            } else {
-                                                fg
-                                            })
+                                            .border_color(if dim { p.border } else { fg })
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
-                                            .gap(px(4.))
+                                            .gap(px(5.))
                                             .text_xs()
                                             .font_weight(if status == MarkCompletion::Hard {
                                                 FontWeight::BOLD
@@ -4285,8 +5290,43 @@ impl AtlasApp {
                                                 FontWeight::MEDIUM
                                             })
                                             .text_color(fg)
-                                            .child(mark_short_zh(mk))
-                                            .child(div().text_size(px(10.)).child(st_lbl))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .when_some(boss_img, |d, im| {
+                                                        d.child(
+                                                            div()
+                                                                .w(px(18.))
+                                                                .h(px(18.))
+                                                                .flex_shrink_0()
+                                                                .opacity(if dim { 0.45 } else { 1.0 })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(
+                                                                    img(im)
+                                                                        .w(px(18.))
+                                                                        .h(px(18.))
+                                                                        .object_fit(ObjectFit::Contain),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .child(mark_short_zh(mk)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.))
+                                                    .child(st_lbl),
+                                            )
                                     }))
                             })),
                     );
@@ -4309,9 +5349,7 @@ impl AtlasApp {
                     .gap(px(8.))
                     .children(rows.into_iter().map(|(cid, name_zh, name_en, tainted, unlocked, _aid, _method, marks, hard_count)| {
                         let is_sel = selected_cid == Some(cid);
-                        let avatar: AnyElement = if let Some(path) =
-                            self.state.char_icon_path_for(cid).cloned()
-                        {
+                        let avatar: AnyElement = if let Some(image) = self.state.char_image(cid) {
                             div()
                                 .w(px(36.))
                                 .h(px(36.))
@@ -4323,7 +5361,7 @@ impl AtlasApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(img(path).w(px(30.)).h(px(30.)).object_fit(ObjectFit::Contain))
+                                .child(img(image).w(px(30.)).h(px(30.)).object_fit(ObjectFit::Contain))
                                 .into_any_element()
                         } else {
                             div()
@@ -4419,6 +5457,8 @@ impl AtlasApp {
                                     .gap(px(4.))
                                     .children(marks.into_iter().map(|(mk, status)| {
                                         let (fg, bg) = p.mark_colors(status);
+                                        let boss_img = self.state.boss_image(mk);
+                                        let dim = status == MarkCompletion::NotBeaten;
                                         div()
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
@@ -4427,11 +5467,11 @@ impl AtlasApp {
                                             .rounded(px(6.))
                                             .bg(bg)
                                             .border_1()
-                                            .border_color(if status == MarkCompletion::NotBeaten {
-                                                p.border
-                                            } else {
-                                                fg
-                                            })
+                                            .border_color(if dim { p.border } else { fg })
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.))
                                             .text_xs()
                                             .font_weight(if status == MarkCompletion::Hard {
                                                 FontWeight::BOLD
@@ -4439,6 +5479,24 @@ impl AtlasApp {
                                                 FontWeight::NORMAL
                                             })
                                             .text_color(fg)
+                                            .when_some(boss_img, |d, im| {
+                                                d.child(
+                                                    div()
+                                                        .w(px(18.))
+                                                        .h(px(18.))
+                                                        .flex_shrink_0()
+                                                        .opacity(if dim { 0.42 } else { 1.0 })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            img(im)
+                                                                .w(px(18.))
+                                                                .h(px(18.))
+                                                                .object_fit(ObjectFit::Contain),
+                                                        ),
+                                                )
+                                            })
                                             .child(mark_short_zh(mk))
                                     })),
                             )
@@ -4579,7 +5637,38 @@ impl AtlasApp {
         let end = (start + per_page).min(total);
         let page_rows: Vec<_> = filtered[start..end]
             .iter()
-            .map(|a| ((*a).clone(), snap.map(|s| s.is_achievement_unlocked(a.id))))
+            .map(|a| {
+                let reward_img: Option<Arc<Image>> = self
+                    .state
+                    .catalog
+                    .items
+                    .iter()
+                    .find(|it| it.achievement_id == Some(a.id))
+                    .and_then(|it| self.state.item_image(it.id))
+                    .or_else(|| {
+                        self.state
+                            .catalog
+                            .characters
+                            .iter()
+                            .find(|c| c.unlock_achievement_id == Some(a.id))
+                            .and_then(|c| self.state.char_image(c.id))
+                    })
+                    .or_else(|| {
+                        self.state
+                            .catalog
+                            .unlockables
+                            .iter()
+                            .find(|u| u.achievement_id == Some(a.id))
+                            .and_then(|u| {
+                                self.state.unlockable_image(&u.id, u.category, u.numeric_id)
+                            })
+                    });
+                (
+                    (*a).clone(),
+                    snap.map(|s| s.is_achievement_unlocked(a.id)),
+                    reward_img,
+                )
+            })
             .collect();
         drop(filtered);
         self.state.ach_page_index = page;
@@ -4591,17 +5680,20 @@ impl AtlasApp {
             .child(mode_bar)
             .child(
                 div()
+                    .relative()
+                    .overflow_hidden()
                     .p(px(14.))
                     .rounded(px(14.))
                     .bg(p.card)
                     .border_1()
-                    .border_color(p.border)
+                    .border_color(p.border_strong)
                     .shadow(p.card_shadows())
                     .flex()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
                     .gap(px(10.))
+                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
                     .child(
                         div()
                             .flex_1()
@@ -4703,7 +5795,45 @@ impl AtlasApp {
                                 .flex_row()
                                 .items_stretch()
                                 .gap(px(8.))
-                                .children(pair.iter().map(|(ach, unlocked)| {
+                                .children(pair.iter().map(|(ach, unlocked, reward_img)| {
+                                    let icon_tile: AnyElement = if let Some(image) = reward_img.clone() {
+                                        div()
+                                            .w(px(30.))
+                                            .h(px(30.))
+                                            .flex_shrink_0()
+                                            .rounded(px(8.))
+                                            .bg(p.card_alt)
+                                            .border_1()
+                                            .border_color(p.border_strong)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                img(image)
+                                                    .w(px(24.))
+                                                    .h(px(24.))
+                                                    .object_fit(ObjectFit::Contain),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .w(px(30.))
+                                            .h(px(30.))
+                                            .flex_shrink_0()
+                                            .rounded(px(8.))
+                                            .bg(p.card_alt)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text_muted)
+                                            .child(format!("#{}", ach.id))
+                                            .into_any_element()
+                                    };
+
                                     div()
                                         .flex_1()
                                         .min_w_0()
@@ -4716,87 +5846,97 @@ impl AtlasApp {
                                         .border_color(p.border)
                                         .shadow(p.card_shadows())
                                         .flex()
-                                        .flex_col()
-                                        .justify_between()
-                                        .gap(px(8.))
+                                        .flex_row()
+                                        .items_start()
+                                        .gap(px(10.))
+                                        .child(icon_tile)
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .flex()
-                                                .flex_row()
-                                                .items_start()
+                                                .flex_col()
                                                 .justify_between()
-                                                .gap(px(8.))
+                                                .gap(px(7.))
                                                 .child(
                                                     div()
-                                                        .flex_1()
-                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_start()
+                                                        .justify_between()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .flex_wrap()
+                                                                .items_center()
+                                                                .gap(px(6.))
+                                                                .child(motion::vektor_status_pill(
+                                                                    format!("#{}", ach.id),
+                                                                    p.text_secondary,
+                                                                    p.card_alt,
+                                                                    p.border,
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .text_sm()
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(p.text)
+                                                                        .child(ach.name_zh.clone()),
+                                                                ),
+                                                        )
+                                                        .child(match unlocked {
+                                                            Some(true) => motion::vektor_status_pill(
+                                                                "UNLOCKED",
+                                                                p.success,
+                                                                p.success_soft,
+                                                                p.success,
+                                                            ),
+                                                            Some(false) => motion::vektor_status_pill(
+                                                                "LOCKED",
+                                                                p.danger,
+                                                                p.danger_soft,
+                                                                p.danger,
+                                                            ),
+                                                            None => motion::vektor_status_pill(
+                                                                "NO SAVE",
+                                                                p.text_muted,
+                                                                p.neutral_soft,
+                                                                p.border,
+                                                            ),
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
                                                         .flex()
                                                         .flex_row()
                                                         .flex_wrap()
                                                         .items_center()
+                                                        .justify_between()
                                                         .gap(px(6.))
-                                                        .child(motion::vektor_status_pill(
-                                                            format!("#{}", ach.id),
-                                                            p.text_secondary,
-                                                            p.card_alt,
-                                                            p.border,
-                                                        ))
                                                         .child(
                                                             div()
-                                                                .text_sm()
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(p.text)
-                                                                .child(ach.name_zh.clone()),
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .text_color(p.text_secondary)
+                                                                .child(ach.unlock_method_zh.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(4.))
+                                                                .when(ach.is_hard_only, |d| {
+                                                                    d.child(pill("仅困难", p.danger, p.danger_soft))
+                                                                })
+                                                                .child(pill(&ach.reward_kind, p.info, p.info_soft)),
                                                         ),
-                                                )
-                                                .child(match unlocked {
-                                                    Some(true) => motion::vektor_status_pill(
-                                                        "UNLOCKED",
-                                                        p.success,
-                                                        p.success_soft,
-                                                        p.success,
-                                                    ),
-                                                    Some(false) => motion::vektor_status_pill(
-                                                        "LOCKED",
-                                                        p.danger,
-                                                        p.danger_soft,
-                                                        p.danger,
-                                                    ),
-                                                    None => motion::vektor_status_pill(
-                                                        "NO SAVE",
-                                                        p.text_muted,
-                                                        p.neutral_soft,
-                                                        p.border,
-                                                    ),
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(6.))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_xs()
-                                                        .text_color(p.text_secondary)
-                                                        .child(ach.unlock_method_zh.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(4.))
-                                                        .when(ach.is_hard_only, |d| {
-                                                            d.child(pill("仅困难", p.danger, p.danger_soft))
-                                                        })
-                                                        .child(pill(&ach.reward_kind, p.info, p.info_soft)),
                                                 ),
                                         )
                                 }))
@@ -5030,7 +6170,7 @@ impl AtlasApp {
                             )
                     })),
             )
-            // 策略规则说明 + 游戏内原生 HUD 同步直达
+            // 策略规则说明
             .child(
                 div()
                     .p(px(12.))
@@ -5040,44 +6180,14 @@ impl AtlasApp {
                     .border_color(p.border)
                     .flex()
                     .flex_row()
-                    .flex_wrap()
                     .items_center()
-                    .justify_between()
-                    .gap(px(10.))
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(220.))
+                            .min_w_0()
                             .text_xs()
                             .text_color(p.text_secondary)
                             .child(format!("当前策略规则：{desc}")),
-                    )
-                    .child(
-                        div()
-                            .id("plan-sync-hud-mod")
-                            .cursor_pointer()
-                            .px(px(12.))
-                            .py(px(6.))
-                            .rounded(px(999.))
-                            .bg(p.accent)
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.on_accent)
-                            .hover(|s| s.bg(p.accent_hover))
-                            .on_click(cx.listener(|this, _, _w, cx| {
-                                if this.state.mod_env.mod_installed {
-                                    this.state.sync_snapshot_to_hud_mod_action();
-                                } else {
-                                    this.state.active_tab = ActiveTab::Settings;
-                                    this.state.bump_motion();
-                                }
-                                cx.notify();
-                            }))
-                            .child(if self.state.mod_env.mod_installed {
-                                "同步缺口至游戏内原生 HUD"
-                            } else {
-                                "安装游戏内原生 HUD 模组"
-                            }),
                     ),
             )
             .when(self.state.report.is_none(), |el| {
@@ -5152,9 +6262,8 @@ impl AtlasApp {
                                 .unwrap_or(cid >= 17)
                         });
                         let char_avatar: Option<AnyElement> = char_id
-                            .and_then(|cid| self.state.char_icon_path_for(cid))
-                            .cloned()
-                            .map(|path| {
+                            .and_then(|cid| self.state.char_image(cid))
+                            .map(|image| {
                                 div()
                                     .w(px(48.))
                                     .h(px(48.))
@@ -5166,13 +6275,12 @@ impl AtlasApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(img(path).w(px(40.)).h(px(40.)).object_fit(ObjectFit::Contain))
+                                    .child(img(image).w(px(40.)).h(px(40.)).object_fit(ObjectFit::Contain))
                                     .into_any_element()
                             });
                         let boss_avatar: Option<AnyElement> = primary_mark
-                            .and_then(|mk| self.state.boss_icon_path_for(mk))
-                            .cloned()
-                            .map(|path| {
+                            .and_then(|mk| self.state.boss_image(mk))
+                            .map(|image| {
                                 div()
                                     .w(px(48.))
                                     .h(px(48.))
@@ -5184,7 +6292,7 @@ impl AtlasApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(img(path).w(px(40.)).h(px(40.)).object_fit(ObjectFit::Contain))
+                                    .child(img(image).w(px(40.)).h(px(40.)).object_fit(ObjectFit::Contain))
                                     .into_any_element()
                             });
                         let char_intro = match char_id {
@@ -5205,7 +6313,7 @@ impl AtlasApp {
                             .rounded(px(16.))
                             .bg(p.card)
                             .border_1()
-                            .border_color(p.border)
+                            .border_color(p.border_strong)
                             .shadow(p.card_shadows())
                             .flex()
                             .flex_col()
@@ -5436,9 +6544,8 @@ impl AtlasApp {
                                                             {
                                                                 let item_icon: Option<AnyElement> =
                                                                     self.state
-                                                                        .icon_path_for(item_id)
-                                                                        .cloned()
-                                                                        .map(|path| {
+                                                                        .item_image(item_id)
+                                                                        .map(|image| {
                                                                             div()
                                                                                 .w(px(40.))
                                                                                 .h(px(40.))
@@ -5451,7 +6558,7 @@ impl AtlasApp {
                                                                                 .items_center()
                                                                                 .justify_center()
                                                                                 .child(
-                                                                                    img(path)
+                                                                                    img(image)
                                                                                         .w(px(32.))
                                                                                         .h(px(32.))
                                                                                         .object_fit(
@@ -5549,13 +6656,38 @@ impl AtlasApp {
                                                                     )
                                                                     .into_any_element()
                                                             } else {
-                                                                let char_reward_icon: Option<AnyElement> = t
+                                                                let reward_icon_img: Option<Arc<Image>> = t
                                                                     .reward_character_id
                                                                     .and_then(|cid| {
-                                                                        self.state.char_icon_path_for(cid)
+                                                                        self.state.char_image(cid)
                                                                     })
-                                                                    .cloned()
-                                                                    .map(|path| {
+                                                                    .or_else(|| {
+                                                                        t.achievement_id.and_then(|aid| {
+                                                                            self.state
+                                                                                .catalog
+                                                                                .unlockables
+                                                                                .iter()
+                                                                                .find(|u| {
+                                                                                    u.achievement_id
+                                                                                        == Some(aid)
+                                                                                })
+                                                                                .and_then(|u| {
+                                                                                    self.state
+                                                                                        .unlockable_image(
+                                                                                            &u.id,
+                                                                                            u.category,
+                                                                                            u.numeric_id,
+                                                                                        )
+                                                                                })
+                                                                        })
+                                                                    })
+                                                                    .or_else(|| {
+                                                                        t.mark_kind.and_then(|mk| {
+                                                                            self.state.boss_image(mk)
+                                                                        })
+                                                                    });
+                                                                let char_reward_icon: Option<AnyElement> =
+                                                                    reward_icon_img.map(|image| {
                                                                         div()
                                                                             .w(px(40.))
                                                                             .h(px(40.))
@@ -5568,7 +6700,7 @@ impl AtlasApp {
                                                                             .items_center()
                                                                             .justify_center()
                                                                             .child(
-                                                                                img(path)
+                                                                                img(image)
                                                                                     .w(px(34.))
                                                                                     .h(px(34.))
                                                                                     .object_fit(
@@ -5664,18 +6796,355 @@ impl AtlasApp {
 
     fn render_settings(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let current_theme = self.state.theme;
+        let current_layout = self.state.nav_layout;
         let mod_env = &self.state.mod_env;
+        let mod_busy = self.state.mod_busy_action.clone();
+        let is_mod_busy = mod_busy.is_some();
         let pad_enabled = self.state.prefs.gamepad_enabled;
         let auto_sync_mod = self.state.prefs.auto_sync_mod_data;
         let rec_short = self.state.prefs.record_short_resets;
         let mod_feedback = self.state.mod_action_feedback.clone();
+        let installed_ver_label = mod_env
+            .mod_installed_version
+            .as_deref()
+            .unwrap_or("0.5.0")
+            .to_string();
+        let bundled_ver_label = mod_env
+            .bundled_mod_version
+            .as_deref()
+            .unwrap_or("0.5.0")
+            .to_string();
 
-        let hud_mod_card = div()
+        // 1. 导航与界面布局热切换卡（左侧边栏 ↔ 全局顶部悬浮胶囊栏）
+        let nav_layout_card = div()
+            .w_full()
             .p(px(18.))
             .rounded(px(14.))
             .bg(p.card)
             .border_1()
-            .border_color(p.border)
+            .border_color(p.border_strong)
+            .shadow(p.card_shadows())
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child("导航与界面布局"),
+                            )
+                            .child(motion::vektor_status_pill(
+                                current_layout.label_zh(),
+                                p.accent,
+                                p.accent_soft,
+                                p.accent,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("实时热切换 · 自动保存至本地偏好"),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .children(
+                        [
+                            (
+                                NavLayout::Sidebar,
+                                "左侧边栏导航",
+                                "经典磨砂侧栏常驻 8 大工作区与 Steam 3 槽位快速切换，适合多槽位频繁对照。",
+                            ),
+                            (
+                                NavLayout::TopCapsule,
+                                "全局顶部悬浮胶囊栏",
+                                "隐藏左侧栏释放 100% 横向视野，顶部悬浮磨砂胶囊集成 8 页签、主题轮换与下拉存档浮层。",
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(layout, title, desc)| {
+                            let active = layout == current_layout;
+                            div()
+                                .id(SharedString::from(format!(
+                                    "set-nav-layout-{}",
+                                    layout.as_str()
+                                )))
+                                .flex_1()
+                                .min_w(px(260.))
+                                .cursor_pointer()
+                                .p(px(13.))
+                                .rounded(px(12.))
+                                .bg(if active { p.card_selected } else { p.card_alt })
+                                .border_1()
+                                .border_color(if active { p.accent } else { p.border })
+                                .when(active, |s| s.shadow(p.card_shadows()))
+                                .hover(|s| {
+                                    if active {
+                                        s
+                                    } else {
+                                        s.bg(p.card_hover).border_color(p.border_strong)
+                                    }
+                                })
+                                .active(|s| s.bg(p.card_active))
+                                .on_click(cx.listener(move |this, _, _w, cx| {
+                                    this.apply_nav_layout_with_toast(layout, cx);
+                                    cx.notify();
+                                }))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if active { p.accent } else { p.text })
+                                                .child(title),
+                                        )
+                                        .child(motion::vektor_status_pill(
+                                            if active { "当前使用" } else { "点击切换" },
+                                            if active { p.on_accent } else { p.text_muted },
+                                            if active { p.accent } else { p.card },
+                                            if active { p.accent } else { p.border },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .line_height(relative(1.45))
+                                        .child(desc),
+                                )
+                        }),
+                    ),
+            );
+
+        // 2. 四套磨砂主题与原版游戏材质展廊（2×2 严整网格）
+        let theme_gallery_card = div()
+            .w_full()
+            .p(px(18.))
+            .rounded(px(14.))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.border_strong)
+            .shadow(p.card_shadows())
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text)
+                            .child("四套游戏磨砂主题展廊"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("实装游戏原版地板底纹、雕像水印、门扉徽章与全界面磨砂材质"),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .children(AppTheme::ALL.chunks(2).map(|pair| {
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .gap(px(12.))
+                            .children(pair.iter().copied().map(|theme| {
+                                let active = theme == current_theme;
+                                let lore = theme_art::theme_lore(theme);
+                                let plate_img = self
+                                    .theme_art
+                                    .bg_plate_for(theme)
+                                    .unwrap_or_else(|| self.theme_art.scene_for(theme));
+                                let emblem_img = self.theme_art.emblem_for(theme);
+                                let door_img = self.theme_art.door_for(theme);
+                                let theme_pal = Palette::new(theme);
+                                div()
+                                    .id(SharedString::from(format!("set-theme-{}", theme.as_str())))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .cursor_pointer()
+                                    .rounded(px(14.))
+                                    .overflow_hidden()
+                                    .bg(if active { p.card_selected } else { p.card_alt })
+                                    .border_1()
+                                    .border_color(if active { p.accent } else { p.border })
+                                    .shadow(p.card_shadows())
+                                    .hover(|s| s.border_color(p.accent))
+                                    .active(|s| s.bg(p.card_active))
+                                    .on_click(cx.listener(move |this, _, _w, cx| {
+                                        this.apply_theme_with_toast(theme, cx);
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .h(px(102.))
+                                            .bg(theme_pal.canvas)
+                                            .overflow_hidden()
+                                            .child(
+                                                img(plate_img)
+                                                    .size_full()
+                                                    .object_fit(ObjectFit::Cover),
+                                            )
+                                            .when_some(emblem_img, |el, em| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .right(px(10.))
+                                                        .bottom(px(6.))
+                                                        .w(px(66.))
+                                                        .h(px(66.))
+                                                        .opacity(0.45)
+                                                        .child(
+                                                            img(em)
+                                                                .size_full()
+                                                                .object_fit(ObjectFit::Contain),
+                                                        ),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(8.))
+                                                    .left(px(8.))
+                                                    .px(px(8.))
+                                                    .py(px(2.))
+                                                    .rounded(px(999.))
+                                                    .bg(theme_pal.topbar)
+                                                    .border_1()
+                                                    .border_color(theme_pal.border_strong)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme_pal.text)
+                                                    .child(lore.room_badge_zh),
+                                            )
+                                            .when(active, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(8.))
+                                                        .right(px(8.))
+                                                        .px(px(8.))
+                                                        .py(px(3.))
+                                                        .rounded(px(999.))
+                                                        .bg(p.accent)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(p.on_accent)
+                                                        .child("当前主题"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .p(px(12.))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .w(px(38.))
+                                                    .h(px(38.))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(8.))
+                                                    .overflow_hidden()
+                                                    .border_1()
+                                                    .border_color(lore.banner_border)
+                                                    .child(
+                                                        img(door_img)
+                                                            .w(px(38.))
+                                                            .h(px(38.))
+                                                            .object_fit(ObjectFit::Cover),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(p.text)
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "{} · {}",
+                                                                theme.label_zh(),
+                                                                lore.room_title_zh
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .truncate()
+                                                            .child(lore.room_flavor_zh),
+                                                    ),
+                                            ),
+                                    )
+                            }))
+                    })),
+            );
+
+        // 3. 统一异步原生 HUD 模组管理中心（全软件唯一 Mod 控制入口）
+        let hud_mod_card = div()
+            .w_full()
+            .p(px(18.))
+            .rounded(px(14.))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.border_strong)
             .shadow(p.card_shadows())
             .flex()
             .flex_col()
@@ -5700,17 +7169,11 @@ impl AtlasApp {
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.text)
-                                    .child("游戏内原生 HUD 模组与对局战史采集中心"),
+                                    .child("游戏内原生 HUD 模组管理中心"),
                             )
                             .child(motion::vektor_status_pill(
                                 if mod_env.mod_installed {
-                                    format!(
-                                        "MOD v{}",
-                                        mod_env
-                                            .mod_installed_version
-                                            .as_deref()
-                                            .unwrap_or("0.4.0")
-                                    )
+                                    format!("MOD v{installed_ver_label}")
                                 } else {
                                     "MOD 未安装".into()
                                 },
@@ -5722,6 +7185,14 @@ impl AtlasApp {
                                 },
                                 if mod_env.mod_installed { p.success } else { p.warning },
                             ))
+                            .when(mod_env.mod_update_available, |el| {
+                                el.child(motion::vektor_status_pill(
+                                    format!("发现新版 v{bundled_ver_label}，可一键更新"),
+                                    p.warning,
+                                    p.warning_soft,
+                                    p.warning,
+                                ))
+                            })
                             .child(motion::vektor_status_pill(
                                 if mod_env.mcm_installed {
                                     "MCM 2494192799 已就绪"
@@ -5731,6 +7202,28 @@ impl AtlasApp {
                                 if mod_env.mcm_installed { p.info } else { p.danger },
                                 if mod_env.mcm_installed { p.info_soft } else { p.danger_soft },
                                 if mod_env.mcm_installed { p.info } else { p.danger },
+                            ))
+                            .child(motion::vektor_status_pill(
+                                match mod_env.mods_enabled_in_options {
+                                    Some(true) => "EnableMods=1",
+                                    Some(false) => "EnableMods=0",
+                                    None => "EnableMods=未知",
+                                },
+                                match mod_env.mods_enabled_in_options {
+                                    Some(true) => p.success,
+                                    Some(false) => p.danger,
+                                    None => p.text_muted,
+                                },
+                                match mod_env.mods_enabled_in_options {
+                                    Some(true) => p.success_soft,
+                                    Some(false) => p.danger_soft,
+                                    None => p.neutral_soft,
+                                },
+                                match mod_env.mods_enabled_in_options {
+                                    Some(true) => p.success,
+                                    Some(false) => p.danger,
+                                    None => p.border,
+                                },
                             )),
                     )
                     .child(
@@ -5742,80 +7235,78 @@ impl AtlasApp {
                             .gap(px(8.))
                             .child(self.topbar_action_btn(
                                 "set-install-hud-mod",
-                                if mod_env.mod_installed {
-                                    "更新原生 HUD 模组"
+                                if mod_env.mod_update_available {
+                                    "一键更新模组"
+                                } else if mod_env.mod_installed {
+                                    "重新安装/更新"
                                 } else {
-                                    "一键安装原生 HUD 模组"
+                                    "一键安装模组"
                                 },
-                                false,
+                                is_mod_busy,
                                 true,
                                 p,
                                 cx,
-                                |this, cx| {
-                                    this.state.install_or_update_hud_mod_action();
-                                    cx.notify();
-                                },
+                                |this, cx| this.trigger_mod_install_or_update(cx),
                             ))
                             .child(self.topbar_action_btn(
                                 "set-sync-hud-mod",
                                 "同步存档缺口",
-                                !mod_env.mod_installed,
+                                is_mod_busy || !mod_env.mod_installed,
                                 false,
                                 p,
                                 cx,
-                                |this, cx| {
-                                    this.state.sync_snapshot_to_hud_mod_action();
-                                    cx.notify();
-                                },
+                                |this, cx| this.trigger_mod_sync(cx),
                             ))
                             .child(self.topbar_action_btn(
                                 "set-import-mod-runs",
                                 "立即导入战史",
-                                false,
+                                is_mod_busy,
                                 false,
                                 p,
                                 cx,
-                                |this, cx| {
-                                    let n = this.state.import_mod_runs_now();
-                                    if n == 0 {
-                                        this.state.mod_action_feedback = Some((
-                                            true,
-                                            format!(
-                                                "扫描完成：当前战史库共 {} 局，暂无新增待导入对局。",
-                                                this.state.run_history.len()
-                                            ),
-                                        ));
-                                    } else {
-                                        this.state.mod_action_feedback = Some((
-                                            true,
-                                            format!("成功导入 {n} 局完整战史，请前往「06 对局战史」查看总结表。"),
-                                        ));
-                                    }
-                                    cx.notify();
-                                },
+                                |this, cx| this.trigger_mod_import_runs(cx),
                             ))
                             .when(mod_env.mod_installed, |el| {
                                 el.child(self.topbar_action_btn(
                                     "set-uninstall-hud-mod",
                                     "卸载模组",
-                                    false,
+                                    is_mod_busy,
                                     false,
                                     p,
                                     cx,
-                                    |this, cx| {
-                                        this.state.uninstall_hud_mod_action();
-                                        cx.notify();
-                                    },
+                                    |this, cx| this.trigger_mod_uninstall(cx),
                                 ))
                             }),
                     ),
             )
+            .when_some(mod_busy, |el, busy_msg| {
+                el.child(
+                    div()
+                        .p(px(10.))
+                        .rounded(px(10.))
+                        .bg(p.info_soft)
+                        .border_1()
+                        .border_color(p.info)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().w(px(7.)).h(px(7.)).rounded(px(999.)).bg(p.info))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.info)
+                                .child(busy_msg),
+                        ),
+                )
+            })
             .child(
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
                     .line_height(relative(1.5))
-                    .child("由官方 Lua 模组（isaac_atlas_hud，已随便携包内置）在游戏画面内原生绘制缺失红标、车轮战/死寂倒计时、置顶目标与图鉴首亮飘字，并在每局结束时完整采集全部数值、道具、楼层与 Boss 战史；所有开关与坐标均通过 Steam 前置模组 Mod Config Menu Pure 中文版（ID: 2494192799）在游戏内按 L 键实时调节。"),
+                    .child("由随包内置的官方 Lua 模组（isaac_atlas_hud）在游戏内原生绘制缺失红标、车轮战/死寂倒计时、置顶目标与图鉴首亮飘字，并在每局结束时完整采集全部数值、道具、楼层与 Boss 战史；所有操作均在后台线程异步执行，绝不卡顿界面。游戏内按 L 键可通过 MCM (2494192799) 自由调整 HUD。"),
             )
             .child(
                 div()
@@ -5973,6 +7464,27 @@ impl AtlasApp {
             .flex()
             .flex_col()
             .gap(px(14.))
+            // 1. 导航与界面布局
+            .child(motion::with_bento_entrance(
+                "set-nav-layout-card",
+                self.state.motion_epoch,
+                0,
+                p.comet_accent,
+                14.0,
+                true,
+                nav_layout_card,
+            ))
+            // 2. 四套磨砂主题展廊
+            .child(motion::with_bento_entrance(
+                "set-theme-gallery-card",
+                self.state.motion_epoch,
+                0,
+                p.comet_accent,
+                14.0,
+                true,
+                theme_gallery_card,
+            ))
+            // 3. 统一异步原生 HUD 模组管理中心
             .child(motion::with_bento_entrance(
                 "set-hud-mod-card",
                 self.state.motion_epoch,
@@ -5982,147 +7494,6 @@ impl AtlasApp {
                 true,
                 hud_mod_card,
             ))
-            // 房间主题插画展廊（三套真实游戏房间场景预览与一键切换）
-            .child(
-                div()
-                    .p(px(18.))
-                    .rounded(px(14.))
-                    .bg(p.card)
-                    .border_1()
-                    .border_color(p.border)
-                    .shadow(p.card_shadows())
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text)
-                                    .child("房间主题与场景插画"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child("取材游戏真实房间构造：专属全景画、门扉徽章与背景光效"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(12.))
-                            .children(AppTheme::ALL.into_iter().map(|theme| {
-                                let active = theme == current_theme;
-                                let lore = theme_art::theme_lore(theme);
-                                let scene_img = self.theme_art.scene_for(theme);
-                                let door_img = self.theme_art.door_for(theme);
-                                div()
-                                    .id(SharedString::from(format!("set-theme-{}", theme.as_str())))
-                                    .flex_1()
-                                    .min_w(px(196.))
-                                    .cursor_pointer()
-                                    .rounded(px(14.))
-                                    .overflow_hidden()
-                                    .bg(if active { p.card_selected } else { p.card_alt })
-                                    .border_1()
-                                    .border_color(if active { p.accent } else { p.border })
-                                    .shadow(p.card_shadows())
-                                    .hover(|s| s.border_color(p.accent))
-                                    .active(|s| s.bg(p.card_active))
-                                    .on_click(cx.listener(move |this, _, _w, cx| {
-                                        this.state.set_theme(theme);
-                                        cx.notify();
-                                    }))
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .w_full()
-                                            .h(px(108.))
-                                            .overflow_hidden()
-                                            .child(
-                                                img(scene_img)
-                                                    .size_full()
-                                                    .object_fit(ObjectFit::Cover),
-                                            )
-                                            .when(active, |el| {
-                                                el.child(
-                                                    div()
-                                                        .absolute()
-                                                        .top(px(8.))
-                                                        .right(px(8.))
-                                                        .px(px(8.))
-                                                        .py(px(3.))
-                                                        .rounded(px(999.))
-                                                        .bg(p.accent)
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(p.on_accent)
-                                                        .child("当前房间"),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .p(px(12.))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(10.))
-                                            .child(
-                                                div()
-                                                    .w(px(38.))
-                                                    .h(px(38.))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(8.))
-                                                    .overflow_hidden()
-                                                    .border_1()
-                                                    .border_color(lore.banner_border)
-                                                    .child(
-                                                        img(door_img)
-                                                            .w(px(38.))
-                                                            .h(px(38.))
-                                                            .object_fit(ObjectFit::Cover),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.))
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(p.text)
-                                                            .truncate()
-                                                            .child(format!("{} · {}", theme.label_zh(), lore.room_title_zh)),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.text_muted)
-                                                            .truncate()
-                                                            .child(lore.room_flavor_zh),
-                                                    ),
-                                            ),
-                                    )
-                            })),
-                    ),
-            )
             // 软件热更新 / 冷更新中心
             .child(self.render_update_center(p, cx))
             // 更新脚本日志框
@@ -6617,6 +7988,10 @@ impl Render for AtlasApp {
 
         let drop_accent = p.accent;
         let drop_bg = p.drop_bg;
+        let nav_layout = self.state.nav_layout;
+        let show_save_popover =
+            nav_layout == NavLayout::TopCapsule && self.state.show_save_popover;
+        let toast_data = self.state.global_toast.clone();
 
         div()
             .id("atlas-root")
@@ -6637,9 +8012,16 @@ impl Render for AtlasApp {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| {
                 this.handle_dropped_paths(paths, cx);
             }))
-            // 左侧栏
-            .child(self.render_sidebar(p, cx))
-            // 右侧主区域（底层铺设当前主题的 GPU 建筑光效画布）
+            // 全窗口真实原版以撒材质底板 + 右下角典雅雕像水印（纯 div+img，0ms PathBuilder）
+            .child(theme_art::render_theme_backdrop(
+                &self.theme_art,
+                self.state.theme,
+            ))
+            // 侧栏模式：显示磨砂左侧边栏；顶部胶囊模式：隐藏左侧栏释放 100% 横向视口宽度
+            .when(nav_layout == NavLayout::Sidebar, |root| {
+                root.child(self.render_sidebar(p, cx))
+            })
+            // 右侧主区域（或胶囊模式下 100% 全宽主区域）
             .child(
                 div()
                     .relative()
@@ -6650,8 +8032,12 @@ impl Render for AtlasApp {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(theme_art::render_room_ambient_canvas(self.state.theme))
-                    .child(self.render_topbar(p, cx))
+                    .child(match nav_layout {
+                        NavLayout::Sidebar => self.render_topbar(p, cx).into_any_element(),
+                        NavLayout::TopCapsule => {
+                            self.render_top_capsule_dock(p, cx).into_any_element()
+                        }
+                    })
                     .child(
                         div()
                             .id("main-scroll")
@@ -6749,6 +8135,10 @@ impl Render for AtlasApp {
                             ),
                     ),
             )
+            // 顶部胶囊模式：右侧磨砂存档切换下拉浮层
+            .when(show_save_popover, |el| {
+                el.child(self.render_save_popover_overlay(p, cx))
+            })
             // 道具详情抽屉
             .when_some(detail_item, |el, item| {
                 el.child(self.render_item_detail_modal(&item, p, cx))
@@ -6756,6 +8146,10 @@ impl Render for AtlasApp {
             // 进度时间线居中弹窗
             .when(self.state.show_timeline_modal, |el| {
                 el.child(self.render_timeline_modal(p, cx))
+            })
+            // 全局顶部居中磨砂浮层 Toast
+            .when_some(toast_data, |el, (ok, msg, _seq)| {
+                el.child(self.render_global_toast(ok, msg, p, cx))
             })
     }
 }
@@ -7095,4 +8489,65 @@ pub(crate) fn mark_short_zh(mark: MarkKind) -> &'static str {
         MarkKind::Beast => "祸兽",
         MarkKind::AllHard => "全困",
     }
+}
+
+fn theme_dot_color(theme: AppTheme) -> Rgba {
+    match theme {
+        AppTheme::Parchment => rgb(0xB55017),
+        AppTheme::AngelRoom => rgb(0xD89B1E),
+        AppTheme::DevilRoom => rgb(0xE04646),
+        AppTheme::VektorObsidian => rgb(0x38BDF8),
+    }
+}
+
+/// 仅通过 `fs::metadata` 计算 Mod `save1..3.dat` 的轻量变化签名（空闲轮询零文件内容读取）。
+fn compute_mod_runs_signature(game_dir: &Path) -> u64 {
+    let mut candidate_dirs = vec![game_dir.join("data").join(HUD_MOD_FOLDER_NAME)];
+    if let Some(docs) = dirs::document_dir() {
+        let my_games = docs.join("My Games");
+        for game_folder in [
+            "Binding of Isaac Repentance+",
+            "Binding of Isaac Repentance",
+        ] {
+            let base = my_games.join(game_folder);
+            candidate_dirs.push(base.join("data").join(HUD_MOD_FOLDER_NAME));
+            candidate_dirs.push(base.join(HUD_MOD_FOLDER_NAME));
+        }
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut found_any = false;
+    for dir in candidate_dirs {
+        for slot in 1..=3u8 {
+            let dat_path = dir.join(format!("save{slot}.dat"));
+            if let Ok(meta) = std::fs::metadata(&dat_path) {
+                found_any = true;
+                dat_path.to_string_lossy().hash(&mut hasher);
+                meta.len().hash(&mut hasher);
+                if let Ok(mt) = meta.modified() {
+                    if let Ok(dur) = mt.duration_since(UNIX_EPOCH) {
+                        dur.as_secs().hash(&mut hasher);
+                        dur.subsec_nanos().hash(&mut hasher);
+                    }
+                }
+            }
+        }
+    }
+    if found_any {
+        hasher.finish().max(1)
+    } else {
+        0
+    }
+}
+
+/// 仅在后台线程读取文件末尾最多 `max_bytes` 字节并解码为 UTF-8。
+fn read_file_tail_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes as u64);
+    let _ = f.seek(SeekFrom::Start(start));
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }

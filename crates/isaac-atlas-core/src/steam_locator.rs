@@ -5,6 +5,166 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AtlasError, Result};
 use crate::model::{GameVersion, SaveSource};
 
+/// Windows 注册表根键：`HKEY_CURRENT_USER`。
+pub const HKEY_CURRENT_USER: usize = 0x8000_0001;
+
+/// Windows 注册表根键：`HKEY_LOCAL_MACHINE`。
+pub const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
+
+#[cfg(windows)]
+mod winreg_ffi {
+    use std::ffi::c_void;
+
+    pub type HKEY = *mut c_void;
+
+    pub const KEY_READ: u32 = 0x0002_0019;
+    pub const KEY_WOW64_64KEY: u32 = 0x0100;
+    pub const KEY_WOW64_32KEY: u32 = 0x0200;
+    pub const REG_SZ: u32 = 1;
+    pub const REG_EXPAND_SZ: u32 = 2;
+    pub const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub fn RegOpenKeyExW(
+            hKey: HKEY,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut HKEY,
+        ) -> i32;
+
+        pub fn RegQueryValueExW(
+            hKey: HKEY,
+            lpValueName: *const u16,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+
+        pub fn RegCloseKey(hKey: HKEY) -> i32;
+    }
+
+    pub struct HkeyGuard(pub HKEY);
+
+    impl Drop for HkeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn normalize_predefined_hkey(hkey_root: usize) -> HKEY {
+        // 64 位 Windows 上预定义根键由 32 位有符号 LONG 符号扩展而来：
+        // ((HKEY)(ULONG_PTR)((LONG)0x80000001)) == 0xFFFF_FFFF_8000_0001
+        if (0x8000_0000..=0x8000_0007).contains(&hkey_root) {
+            ((hkey_root as u32 as i32) as isize) as HKEY
+        } else {
+            hkey_root as HKEY
+        }
+    }
+}
+
+/// 纯 Win32 FFI (`advapi32.dll`) 读取 Windows 注册表字符串值（零子进程、无 cmd 弹窗）。
+///
+/// 在 Windows 上会自动兼容 64 位与 32 位 WOW64 注册表视图；非 Windows 平台恒返回 `None`。
+#[cfg(windows)]
+pub fn read_windows_reg_string(
+    hkey_root: usize,
+    subkey: &str,
+    value_name: &str,
+) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    use winreg_ffi::{
+        normalize_predefined_hkey, HkeyGuard, RegOpenKeyExW, RegQueryValueExW, ERROR_SUCCESS,
+        HKEY, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let root = normalize_predefined_hkey(hkey_root);
+    let subkey_w: Vec<u16> = OsStr::new(subkey)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_w: Vec<u16> = OsStr::new(value_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    for sam in [KEY_READ | KEY_WOW64_64KEY, KEY_READ | KEY_WOW64_32KEY] {
+        let mut raw_hkey: HKEY = ptr::null_mut();
+        let open_status = unsafe {
+            RegOpenKeyExW(root, subkey_w.as_ptr(), 0, sam, &mut raw_hkey)
+        };
+        if open_status != ERROR_SUCCESS || raw_hkey.is_null() {
+            continue;
+        }
+        let guard = HkeyGuard(raw_hkey);
+
+        let mut val_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        let probe_status = unsafe {
+            RegQueryValueExW(
+                guard.0,
+                value_w.as_ptr(),
+                ptr::null_mut(),
+                &mut val_type,
+                ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if probe_status != ERROR_SUCCESS
+            || byte_len == 0
+            || byte_len > 1024 * 1024
+            || (val_type != REG_SZ && val_type != REG_EXPAND_SZ)
+        {
+            continue;
+        }
+
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2) + 1];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        let read_status = unsafe {
+            RegQueryValueExW(
+                guard.0,
+                value_w.as_ptr(),
+                ptr::null_mut(),
+                &mut val_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut actual_bytes,
+            )
+        };
+        if read_status != ERROR_SUCCESS || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) {
+            continue;
+        }
+
+        let u16_len = ((actual_bytes as usize) / 2).min(buf.len());
+        let slice = &buf[..u16_len];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+
+    None
+}
+
+/// 非 Windows 平台占位实现，恒返回 `None`。
+#[cfg(not(windows))]
+pub fn read_windows_reg_string(
+    _hkey_root: usize,
+    _subkey: &str,
+    _value_name: &str,
+) -> Option<String> {
+    None
+}
+
 /// 单个可识别存档槽位信息。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveSlotEntry {
@@ -156,7 +316,24 @@ pub fn discover_local_machine() -> DiscoveryResult {
         PathBuf::from(r"D:\Steam"),
         PathBuf::from(r"E:\Steam"),
     ];
-    let steam_dir = std::process::Command::new("reg.exe").args(["query",r"HKCU\Software\Valve\Steam","/v","SteamPath"]).output().ok().and_then(|o|String::from_utf8_lossy(&o.stdout).split_once("REG_SZ").map(|(_,s)|PathBuf::from(s.trim()))).filter(|p|p.join("userdata").exists()).or_else(||steam_candidates.into_iter().find(|p| p.join("userdata").exists()));
+    let steam_dir = [
+        (HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Valve\Steam",
+            "InstallPath",
+        ),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+    ]
+    .into_iter()
+    .filter_map(|(root, subkey, value_name)| read_windows_reg_string(root, subkey, value_name))
+    .map(PathBuf::from)
+    .find(|p| p.join("userdata").exists())
+    .or_else(|| {
+        steam_candidates
+            .into_iter()
+            .find(|p| p.join("userdata").exists())
+    });
     let docs_dir = dirs::document_dir();
     discover_in_roots(steam_dir.as_deref(), docs_dir.as_deref())
 }
@@ -269,5 +446,26 @@ mod tests {
         let missing = Path::new("nonexistent_account_slot1.dat");
         let err = validate_last_selection(Some(missing)).unwrap_err();
         assert!(matches!(err, AtlasError::LastSelectionMissing { .. }));
+    }
+
+    #[test]
+    fn win32_registry_helper_handles_missing_and_standard_keys_without_subprocess() {
+        assert!(read_windows_reg_string(
+            HKEY_CURRENT_USER,
+            r"Software\IsaacAtlas\NonExistentSubKey_987654321",
+            "MissingValue",
+        )
+        .is_none());
+
+        #[cfg(windows)]
+        {
+            // 验证读取真实 Windows 标准键（HKLM CurrentVersion）能正常通过纯 FFI 返回非空值
+            let product = read_windows_reg_string(
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                "ProductName",
+            );
+            assert!(product.as_deref().is_some_and(|s| !s.is_empty()));
+        }
     }
 }

@@ -1,8 +1,9 @@
-//! IsaacAtlas 桌面端三套真实游戏环境配色与 Apple 材质/层次 Token。
+//! IsaacAtlas v0.5.0 四套「质感毛躁、典雅」磨砂主题与轻量化材质 Token。
 //!
-//! - 默认「羊皮纸」（取材角色选择与通关便签纸暖浅黄）
-//! - 「天使房」（取材游戏真实 `10_cathedral.png` + `door_07_holyroomdoor.png`）
-//! - 「恶魔房」（取材游戏真实 `09_sheol.png` + `door_07_devilroomdoor.png`）
+//! - 「羊皮纸」（默认暖手作书页，透出真实以撒手记纸纹与铜锈暖墨）
+//! - 「天使房」（大教堂冷玉磨砂石板，透出真实 `10_cathedral` 石砖与圣金微边）
+//! - 「恶魔房」（阴间火山黑曜石与猩红余烬，透出真实 `09_sheol` 暗石肌理）
+//! - 「曜石暗夜」（`CzC8bNie` 纯粹暗色磨砂精密工作台，极简克制、专注数据）
 
 use gpui_kit::*;
 use isaac_atlas_core::{ItemState, MarkCompletion};
@@ -10,16 +11,18 @@ use isaac_atlas_core::{ItemState, MarkCompletion};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppTheme {
     #[default]
-    Parchment, // 羊皮纸（默认浅黄，取材游戏角色选择/通关便签）
-    AngelRoom, // 天使房（取材游戏 10_cathedral.png + door_07_holyroomdoor.png）
-    DevilRoom, // 恶魔房（取材游戏 09_sheol.png + door_07_devilroomdoor.png）
+    Parchment, // 羊皮纸（暖手作书页，默认）
+    AngelRoom, // 天使房（大教堂冷玉石板 + 圣金点缀）
+    DevilRoom, // 恶魔房（阴间黑曜石 + 猩红余烬）
+    VektorObsidian, // 曜石暗夜（CzC8bNie 暗色磨砂精密工作台）
 }
 
 impl AppTheme {
-    pub const ALL: [AppTheme; 3] = [
+    pub const ALL: [AppTheme; 4] = [
         AppTheme::Parchment,
         AppTheme::AngelRoom,
         AppTheme::DevilRoom,
+        AppTheme::VektorObsidian,
     ];
 
     pub fn label_zh(self) -> &'static str {
@@ -27,6 +30,7 @@ impl AppTheme {
             AppTheme::Parchment => "羊皮纸",
             AppTheme::AngelRoom => "天使房",
             AppTheme::DevilRoom => "恶魔房",
+            AppTheme::VektorObsidian => "曜石暗夜",
         }
     }
 
@@ -35,6 +39,7 @@ impl AppTheme {
             AppTheme::Parchment => "parchment",
             AppTheme::AngelRoom => "angel_room",
             AppTheme::DevilRoom => "devil_room",
+            AppTheme::VektorObsidian => "vektor_obsidian",
         }
     }
 
@@ -42,7 +47,18 @@ impl AppTheme {
         match s.trim().to_ascii_lowercase().as_str() {
             "angel_room" | "angel" => AppTheme::AngelRoom,
             "devil_room" | "devil" => AppTheme::DevilRoom,
+            "vektor_obsidian" | "obsidian" | "vektor" | "dark" => AppTheme::VektorObsidian,
             _ => AppTheme::Parchment,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn next(self) -> Self {
+        match self {
+            AppTheme::Parchment => AppTheme::AngelRoom,
+            AppTheme::AngelRoom => AppTheme::DevilRoom,
+            AppTheme::DevilRoom => AppTheme::VektorObsidian,
+            AppTheme::VektorObsidian => AppTheme::Parchment,
         }
     }
 }
@@ -90,155 +106,173 @@ impl Palette {
         match theme {
             AppTheme::Parchment => Self {
                 dark: false,
-                canvas: rgb(0xF5F0E6),
-                sidebar: rgb(0xEDE6D8),
-                topbar: rgb(0xF8F4EC),
-                card: rgb(0xFFFDF8),
-                card_alt: rgb(0xF4EEE3),
-                card_hover: rgb(0xEFE8DA),
-                card_active: rgb(0xE8DFCE),
-                card_selected: rgb(0xFCECD9),
-                input_bg: rgb(0xFFFDF8),
-                border: rgb(0xDDD3C2),
-                border_strong: rgb(0xC5B7A1),
-                hairline: rgba(0xFFFFFFCC),
-                text: rgb(0x241E18),
-                text_secondary: rgb(0x5B5146),
-                text_muted: rgb(0x8B7F71),
-                accent: rgb(0xC45D1E),
-                accent_hover: rgb(0xAE4F15),
-                accent_soft: rgba(0xC45D1E1D),
-                comet_accent: rgb(0xDF7B26),
-                on_accent: rgb(0xFFFFFF),
-                success: rgb(0x1E8758),
-                success_soft: rgba(0x1E87581A),
-                info: rgb(0x2567B8),
-                info_soft: rgba(0x2567B81A),
-                danger: rgb(0xBE3838),
-                danger_soft: rgba(0xBE383818),
-                warning: rgb(0xB47409),
-                warning_soft: rgba(0xB474091B),
-                neutral: rgb(0x6D645B),
-                neutral_soft: rgba(0x6D645B1A),
-                drop_bg: rgba(0xC45D1E10),
-                drop_border: rgba(0xC45D1E66),
-                scrim: rgba(0x1F1A1488),
+                canvas: rgb(0xEAE1CF),
+                sidebar: rgba(0xE4D9C4E8),
+                topbar: rgba(0xEFE7D7EB),
+                card: rgba(0xFCF8EFE6),
+                card_alt: rgba(0xF0E6D4D8),
+                card_hover: rgba(0xEBE0CBE8),
+                card_active: rgba(0xE2D4BCEE),
+                card_selected: rgba(0xF8E4CBEE),
+                input_bg: rgba(0xFFFBF2F2),
+                border: rgba(0x8D77594D),
+                border_strong: rgba(0x7D66487D),
+                hairline: rgba(0xFFFDF7DD),
+                text: rgb(0x1E1812),
+                text_secondary: rgb(0x52463A),
+                text_muted: rgb(0x7E7162),
+                accent: rgb(0xB55017),
+                accent_hover: rgb(0x9B4210),
+                accent_soft: rgba(0xB550171E),
+                comet_accent: rgb(0xCE6A24),
+                on_accent: rgb(0xFFFDF9),
+                success: rgb(0x1B7B50),
+                success_soft: rgba(0x1B7B501C),
+                info: rgb(0x215EA8),
+                info_soft: rgba(0x215EA81C),
+                danger: rgb(0xB33333),
+                danger_soft: rgba(0xB333331A),
+                warning: rgb(0xA66808),
+                warning_soft: rgba(0xA668081E),
+                neutral: rgb(0x645A50),
+                neutral_soft: rgba(0x645A501C),
+                drop_bg: rgba(0xB5501714),
+                drop_border: rgba(0xB550176E),
+                scrim: rgba(0x1A140E92),
             },
             AppTheme::AngelRoom => Self {
                 dark: false,
-                canvas: rgb(0xEAF1F6),
-                sidebar: rgb(0xDCE7F0),
-                topbar: rgb(0xF2F7FB),
-                card: rgb(0xFAFCFF),
-                card_alt: rgb(0xE5EEF5),
-                card_hover: rgb(0xDAE7F1),
-                card_active: rgb(0xD0E0EC),
-                card_selected: rgb(0xE0EFFB),
-                input_bg: rgb(0xFFFFFF),
-                border: rgb(0xC0D3E2),
-                border_strong: rgb(0x91B0C9),
-                hairline: rgba(0xFFFFFFE6),
-                text: rgb(0x182B3A),
-                text_secondary: rgb(0x2B5167),
-                text_muted: rgb(0x5D7B91),
-                accent: rgb(0x2B5167),
-                accent_hover: rgb(0x203B4E),
-                accent_soft: rgba(0x2B51671E),
-                comet_accent: rgb(0xE0A31C),
+                canvas: rgb(0xDDE7F0),
+                sidebar: rgba(0xD2E0ECDF),
+                topbar: rgba(0xE9F1F8E8),
+                card: rgba(0xF7FBFFE3),
+                card_alt: rgba(0xE1ECF6D6),
+                card_hover: rgba(0xD7E6F3E6),
+                card_active: rgba(0xCADCEDEE),
+                card_selected: rgba(0xDCECFBF0),
+                input_bg: rgba(0xFAFDFFF2),
+                border: rgba(0x6D90AD4D),
+                border_strong: rgba(0x4E759678),
+                hairline: rgba(0xFFFFFFEB),
+                text: rgb(0x152736),
+                text_secondary: rgb(0x284C64),
+                text_muted: rgb(0x557389),
+                accent: rgb(0x1E4D6B),
+                accent_hover: rgb(0x163B54),
+                accent_soft: rgba(0x1E4D6B1F),
+                comet_accent: rgb(0xD89B1E),
                 on_accent: rgb(0xFFFFFF),
-                success: rgb(0x1D7E5E),
-                success_soft: rgba(0x1D7E5E1A),
-                info: rgb(0x2463A6),
-                info_soft: rgba(0x2463A61A),
-                danger: rgb(0xB83A3A),
-                danger_soft: rgba(0xB83A3A18),
-                warning: rgb(0xB87E0A),
-                warning_soft: rgba(0xF6B41226),
-                neutral: rgb(0x546E82),
-                neutral_soft: rgba(0x546E821A),
-                drop_bg: rgba(0x2B516712),
-                drop_border: rgba(0xC68B0E75),
-                scrim: rgba(0x101C2699),
+                success: rgb(0x1A7858),
+                success_soft: rgba(0x1A78581C),
+                info: rgb(0x1F5D9E),
+                info_soft: rgba(0x1F5D9E1C),
+                danger: rgb(0xB23638),
+                danger_soft: rgba(0xB236381A),
+                warning: rgb(0xB0780A),
+                warning_soft: rgba(0xD89B1E28),
+                neutral: rgb(0x4E687C),
+                neutral_soft: rgba(0x4E687C1C),
+                drop_bg: rgba(0x1E4D6B14),
+                drop_border: rgba(0xD89B1E7A),
+                scrim: rgba(0x0E1A2499),
             },
             AppTheme::DevilRoom => Self {
                 dark: true,
-                canvas: rgb(0x121010),
-                sidebar: rgb(0x171515),
-                topbar: rgb(0x151212),
-                card: rgb(0x1E191A),
-                card_alt: rgb(0x251F20),
-                card_hover: rgb(0x2E2425),
-                card_active: rgb(0x382A2C),
-                card_selected: rgb(0x3D1E20),
-                input_bg: rgb(0x121010),
-                border: rgb(0x33292A),
-                border_strong: rgb(0x523739),
-                hairline: rgba(0xFFFFFF18),
-                text: rgb(0xF2E8E6),
-                text_secondary: rgb(0xBBA9A6),
-                text_muted: rgb(0x867471),
-                accent: rgb(0xC92A2A),
-                accent_hover: rgb(0xDF3B3B),
-                accent_soft: rgba(0xC92A2A2B),
-                comet_accent: rgb(0xF04848),
-                on_accent: rgb(0xFFFFFF),
-                success: rgb(0x46C485),
-                success_soft: rgba(0x46C48522),
-                info: rgb(0x6CA8F5),
-                info_soft: rgba(0x6CA8F522),
-                danger: rgb(0xF05E5E),
-                danger_soft: rgba(0xF05E5E24),
-                warning: rgb(0xF0B046),
-                warning_soft: rgba(0xF0B04624),
-                neutral: rgb(0x9E908E),
-                neutral_soft: rgba(0x9E908E20),
-                drop_bg: rgba(0xC92A2A16),
-                drop_border: rgba(0xC92A2A75),
-                scrim: rgba(0x080506C8),
+                canvas: rgb(0x140E10),
+                sidebar: rgba(0x1A1114E8),
+                topbar: rgba(0x1E1418EC),
+                card: rgba(0x23171CE0),
+                card_alt: rgba(0x2C1D23D8),
+                card_hover: rgba(0x36232AE8),
+                card_active: rgba(0x422A32F0),
+                card_selected: rgba(0x4C1F26EE),
+                input_bg: rgba(0x160F12EE),
+                border: rgba(0xC2848C2E),
+                border_strong: rgba(0xE0464658),
+                hairline: rgba(0xFFE6E81F),
+                text: rgb(0xF5ECEA),
+                text_secondary: rgb(0xC5B0AD),
+                text_muted: rgb(0x8D7774),
+                accent: rgb(0xE04646),
+                accent_hover: rgb(0xEF5A5A),
+                accent_soft: rgba(0xE046462C),
+                comet_accent: rgb(0xE8AD4A),
+                on_accent: rgb(0xFFFDFC),
+                success: rgb(0x49C788),
+                success_soft: rgba(0x49C78824),
+                info: rgb(0x70ACF7),
+                info_soft: rgba(0x70ACF724),
+                danger: rgb(0xF46060),
+                danger_soft: rgba(0xF4606026),
+                warning: rgb(0xF2B84B),
+                warning_soft: rgba(0xF2B84B26),
+                neutral: rgb(0xA49391),
+                neutral_soft: rgba(0xA4939122),
+                drop_bg: rgba(0xE046461A),
+                drop_border: rgba(0xE046467A),
+                scrim: rgba(0x080406CC),
+            },
+            AppTheme::VektorObsidian => Self {
+                dark: true,
+                canvas: rgb(0x0B0F14),
+                sidebar: rgba(0x0F151CE8),
+                topbar: rgba(0x121922EC),
+                card: rgba(0x151D27E6),
+                card_alt: rgba(0x1C2633DC),
+                card_hover: rgba(0x222E3EE8),
+                card_active: rgba(0x2A384CF0),
+                card_selected: rgba(0x183449EE),
+                input_bg: rgba(0x0E141BF0),
+                border: rgba(0x94B8D826),
+                border_strong: rgba(0x94B8D844),
+                hairline: rgba(0xD8ECFF1C),
+                text: rgb(0xECF3FA),
+                text_secondary: rgb(0xA6BACD),
+                text_muted: rgb(0x6E8296),
+                accent: rgb(0x38BDF8),
+                accent_hover: rgb(0x56CBF9),
+                accent_soft: rgba(0x38BDF826),
+                comet_accent: rgb(0x2DD4BF),
+                on_accent: rgb(0x07131D),
+                success: rgb(0x34D399),
+                success_soft: rgba(0x34D39924),
+                info: rgb(0x60A5FA),
+                info_soft: rgba(0x60A5FA24),
+                danger: rgb(0xF87171),
+                danger_soft: rgba(0xF8717124),
+                warning: rgb(0xFBBF24),
+                warning_soft: rgba(0xFBBF2424),
+                neutral: rgb(0x94A3B8),
+                neutral_soft: rgba(0x94A3B822),
+                drop_bg: rgba(0x38BDF818),
+                drop_border: rgba(0x38BDF870),
+                scrim: rgba(0x05080CD0),
             },
         }
     }
 
-    /// Apple 级卡片轻柔和阴影（接触影 + 环境扩散影）。
+    /// 超轻量单层利落卡片阴影（`blur_radius = 6px`，24–48 张卡片高频滚动稳健 60fps）。
     pub fn card_shadows(&self) -> Vec<BoxShadow> {
         if self.dark {
-            vec![
-                BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, 0.42),
-                    offset: point(px(0.), px(6.)),
-                    blur_radius: px(18.),
-                    spread_radius: px(-2.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, 0.25),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(3.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-            ]
+            vec![BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.28),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(6.),
+                spread_radius: px(0.),
+                inset: false,
+            }]
         } else {
-            vec![
-                BoxShadow {
-                    color: hsla(0.08, 0.25, 0.14, 0.07),
-                    offset: point(px(0.), px(4.)),
-                    blur_radius: px(14.),
-                    spread_radius: px(-2.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hsla(0.08, 0.20, 0.12, 0.05),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(2.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-            ]
+            vec![BoxShadow {
+                color: hsla(0.08, 0.22, 0.14, 0.08),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(6.),
+                spread_radius: px(0.),
+                inset: false,
+            }]
         }
     }
 
-    /// 居中浮层弹窗的深层空间阴影。
+    /// 居中浮层弹窗的深层空间阴影（单窗展示，保留层次纵深）。
     pub fn modal_shadows(&self) -> Vec<BoxShadow> {
         vec![
             BoxShadow {

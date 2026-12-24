@@ -7,16 +7,16 @@
 //!   （战报头部 + 严格 2×6 结束属性矩阵 + 全道具构筑墙/饰品携带物 + 楼层与首领击杀时间轴表）。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::component::input::Input;
 use gpui_kit::{prelude::*, *};
 use isaac_atlas_core::{
-    RunBossKill, RunFloorVisit, RunHistorySummary, RunItemEntry, RunOutcome, RunRecord,
-    RunStatsSnapshot, RunTrinketEntry,
+    summarize_run_history, RunBossKill, RunFloorVisit, RunHistorySummary, RunItemEntry, RunOutcome,
+    RunRecord, RunStatsSnapshot, RunTrinketEntry, UnlockableCategory,
 };
 
-use crate::app_state::{ActiveTab, RunOutcomeFilter};
+use crate::app_state::RunOutcomeFilter;
 use crate::motion;
 use crate::platform::open_external;
 use crate::run_summary_card::format_run_duration;
@@ -25,9 +25,15 @@ use crate::ui::AtlasApp;
 
 /// 渲染「对局战史」完整主视图。
 pub fn render_run_history_view(app: &AtlasApp, p: Palette, cx: &mut Context<AtlasApp>) -> Div {
-    let summary = app.state.run_history_summary();
     let filtered_runs = app.state.filtered_run_history();
-    let selected_run = app.state.selected_run_record();
+    let filtered_owned: Vec<RunRecord> = filtered_runs.iter().map(|r| (*r).clone()).collect();
+    let summary = summarize_run_history(&filtered_owned);
+    let selected_run = app
+        .state
+        .selected_run_id
+        .as_deref()
+        .and_then(|id| filtered_runs.iter().find(|r| r.run_id == id).copied())
+        .or_else(|| filtered_runs.first().copied());
     let active_run_id = selected_run.map(|r| r.run_id.as_str());
 
     div()
@@ -37,7 +43,7 @@ pub fn render_run_history_view(app: &AtlasApp, p: Palette, cx: &mut Context<Atla
         .flex_col()
         .gap(px(14.))
         // 1. 顶部 4 列等高 KPI 汇总条
-        .child(render_kpi_strip(app, &summary, p, cx))
+        .child(render_kpi_strip(app, &summary, p))
         // 2. 主体 Master-Detail 双栏（零死区）
         .child(
             div()
@@ -65,12 +71,7 @@ pub fn render_run_history_view(app: &AtlasApp, p: Palette, cx: &mut Context<Atla
 // 1. 顶部 KPI 汇总条（4 张严格等高卡片，items_stretch + vektor_top_rim）
 // ============================================================================
 
-fn render_kpi_strip(
-    app: &AtlasApp,
-    summary: &RunHistorySummary,
-    p: Palette,
-    cx: &mut Context<AtlasApp>,
-) -> Div {
+fn render_kpi_strip(app: &AtlasApp, summary: &RunHistorySummary, p: Palette) -> Div {
     let epoch = app.state.motion_epoch;
     let total_all = app.state.run_history.len();
 
@@ -261,7 +262,8 @@ fn render_kpi_strip(
                 }),
         );
 
-    // Card 4: 累计图鉴首亮 + 右对齐快捷操作按钮
+    // Card 4: 累计图鉴首亮（纯静态 KPI 状态，Mod 管理统一收口至「08 数据与设置」）
+    let mod_installed = app.state.mod_env.mod_installed;
     let card_first_unlocks = div()
         .w_full()
         .p(px(14.))
@@ -271,18 +273,16 @@ fn render_kpi_strip(
         .border_color(p.border)
         .shadow(p.card_shadows())
         .flex()
-        .flex_row()
-        .items_center()
+        .flex_col()
         .justify_between()
-        .gap(px(10.))
+        .gap(px(8.))
         .child(
             div()
-                .min_w_0()
-                .flex_1()
                 .flex()
-                .flex_col()
+                .flex_row()
+                .items_center()
                 .justify_between()
-                .gap(px(8.))
+                .gap(px(6.))
                 .child(
                     div()
                         .text_xs()
@@ -290,93 +290,40 @@ fn render_kpi_strip(
                         .text_color(p.text_muted)
                         .child("累计图鉴首亮"),
                 )
-                .child(
-                    div()
-                        .text_size(px(22.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.warning)
-                        .whitespace_nowrap()
-                        .child(format!("✨ {} 件", summary.total_first_time_items)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_secondary)
-                        .truncate()
-                        .child(if app.state.mod_env.mod_installed {
-                            "原生 HUD Mod 已就绪"
-                        } else {
-                            "安装 Mod 自动记录战史"
-                        }),
-                ),
+                .child(motion::vektor_status_pill(
+                    if mod_installed {
+                        "MOD 已安装"
+                    } else {
+                        "MOD 未安装"
+                    },
+                    if mod_installed { p.success } else { p.warning },
+                    if mod_installed {
+                        p.success_soft
+                    } else {
+                        p.warning_soft
+                    },
+                    if mod_installed { p.success } else { p.warning },
+                )),
         )
         .child(
             div()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .items_end()
-                .justify_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .id("rh-kpi-import-mod-runs")
-                        .cursor_pointer()
-                        .px(px(10.))
-                        .py(px(5.))
-                        .rounded(px(8.))
-                        .bg(p.accent)
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.on_accent)
-                        .whitespace_nowrap()
-                        .hover(|s| s.bg(p.accent_hover))
-                        .on_click(cx.listener(|this, _, _w, cx| {
-                            let added = this.state.import_mod_runs_now();
-                            if added == 0 {
-                                this.state.status_message =
-                                    "已完成 Mod 战史扫描，暂无新增对局记录。".into();
-                            }
-                            this.state.bump_motion();
-                            cx.notify();
-                        }))
-                        .child("导入 Mod 战史"),
-                )
-                .child(
-                    div()
-                        .id("rh-kpi-config-hud-mod")
-                        .cursor_pointer()
-                        .px(px(10.))
-                        .py(px(5.))
-                        .rounded(px(8.))
-                        .bg(p.card_alt)
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text)
-                        .whitespace_nowrap()
-                        .hover(|s| s.bg(p.card_hover))
-                        .on_click(cx.listener(|this, _, _w, cx| {
-                            this.state.active_tab = ActiveTab::Settings;
-                            this.state.bump_motion();
-                            cx.notify();
-                        }))
-                        .child("配置原生 HUD Mod"),
-                ),
+                .text_size(px(24.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.warning)
+                .whitespace_nowrap()
+                .child(format!("✨ {} 件", summary.total_first_time_items)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .truncate()
+                .child(if mod_installed {
+                    "原生 HUD Mod 自动收录战史"
+                } else {
+                    "前往「08 数据与设置」管理 Mod"
+                }),
         );
-
-    let mut kpi4_slot = div().min_w(px(260.)).child(motion::with_bento_entrance(
-        "rh-kpi-first-unlocks",
-        epoch,
-        120,
-        p.comet_accent,
-        14.0,
-        true,
-        card_first_unlocks,
-    ));
-    kpi4_slot.style().flex_grow = Some(1.45);
-    kpi4_slot.style().flex_basis = Some(px(0.).into());
 
     div()
         .w_full()
@@ -412,7 +359,15 @@ fn render_kpi_strip(
             true,
             card_duration,
         )))
-        .child(kpi4_slot)
+        .child(div().flex_1().min_w_0().child(motion::with_bento_entrance(
+            "rh-kpi-first-unlocks",
+            epoch,
+            120,
+            p.comet_accent,
+            14.0,
+            true,
+            card_first_unlocks,
+        )))
 }
 
 // ============================================================================
@@ -657,6 +612,7 @@ fn render_left_master_panel(
                     )
                     .children(char_chips.into_iter().map(|(cid, name, cnt)| {
                         let is_sel = app.state.run_filter_char == Some(cid);
+                        let char_img = app.state.char_image(cid as u32);
                         div()
                             .id(SharedString::from(format!("rh-char-chip-{cid}")))
                             .cursor_pointer()
@@ -666,13 +622,6 @@ fn render_left_master_panel(
                             .bg(if is_sel { p.card_selected } else { p.card_alt })
                             .border_1()
                             .border_color(if is_sel { p.accent } else { p.border })
-                            .text_size(px(11.))
-                            .font_weight(if is_sel {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if is_sel { p.accent } else { p.text_secondary })
                             .hover(|s| s.bg(p.card_hover))
                             .on_click(cx.listener(move |this, _, _w, cx| {
                                 this.state.run_filter_char =
@@ -683,7 +632,30 @@ fn render_left_master_panel(
                                     };
                                 cx.notify();
                             }))
-                            .child(format!("{name} {cnt}"))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .when_some(char_img, |r, icon| {
+                                r.child(
+                                    img(icon)
+                                        .w(px(16.))
+                                        .h(px(16.))
+                                        .flex_shrink_0()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(if is_sel {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_sel { p.accent } else { p.text_secondary })
+                                    .child(format!("{name} {cnt}")),
+                            )
                     })),
             )
         })
@@ -771,10 +743,7 @@ fn render_run_list_row(
     cx: &mut Context<AtlasApp>,
 ) -> impl IntoElement {
     let run_id = run.run_id.clone();
-    let char_icon = app
-        .state
-        .char_icon_path_for(run.character_id as u32)
-        .cloned();
+    let char_icon = app.state.char_image(run.character_id as u32);
     let (out_code, out_fg, out_bg, out_border) = outcome_pill_style(&run.outcome, p);
     let dur_text = format_run_duration(run.duration_secs as u64);
     let seed_text = if run.seed.trim().is_empty() {
@@ -944,9 +913,9 @@ fn render_empty_detail_panel(app: &AtlasApp, p: Palette, cx: &mut Context<AtlasA
                         ))
                         .child(motion::vektor_status_pill(
                             if mod_installed {
-                                "原生 Lua Mod：已安装"
+                                "MOD 已安装"
                             } else {
-                                "原生 Lua Mod：未安装"
+                                "MOD 未安装"
                             },
                             if mod_installed { p.success } else { p.warning },
                             if mod_installed {
@@ -960,7 +929,7 @@ fn render_empty_detail_panel(app: &AtlasApp, p: Palette, cx: &mut Context<AtlasA
                             if mcm_installed {
                                 "MCM 2494192799：已就绪"
                             } else {
-                                "MCM 2494192799：建议订阅"
+                                "MCM 2494192799：未检测到"
                             },
                             if mcm_installed { p.info } else { p.text_muted },
                             if mcm_installed {
@@ -1016,57 +985,28 @@ fn render_empty_detail_panel(app: &AtlasApp, p: Palette, cx: &mut Context<AtlasA
                     p,
                 )),
         )
-        // 操作按钮组
+        // 统一管理提示条（无零散/矛盾的 Mod 安装跳转按钮）
         .child(
             div()
+                .w_full()
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(10.))
+                .bg(p.card_alt)
+                .border_1()
+                .border_color(p.border)
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
+                .justify_between()
                 .gap(px(10.))
                 .child(
                     div()
-                        .id("rh-empty-goto-settings")
-                        .cursor_pointer()
-                        .px(px(16.))
-                        .py(px(8.))
-                        .rounded(px(10.))
-                        .bg(p.accent)
                         .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.on_accent)
-                        .hover(|s| s.bg(p.accent_hover))
-                        .on_click(cx.listener(|this, _, _w, cx| {
-                            this.state.active_tab = ActiveTab::Settings;
-                            this.state.bump_motion();
-                            cx.notify();
-                        }))
-                        .child("前往安装原生 HUD 模组"),
-                )
-                .child(
-                    div()
-                        .id("rh-empty-scan-mod-runs")
-                        .cursor_pointer()
-                        .px(px(16.))
-                        .py(px(8.))
-                        .rounded(px(10.))
-                        .bg(p.card_alt)
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
-                        .hover(|s| s.bg(p.card_hover))
-                        .on_click(cx.listener(|this, _, _w, cx| {
-                            let added = this.state.import_mod_runs_now();
-                            if added == 0 {
-                                this.state.status_message =
-                                    "扫描完成：暂未在 Mod 存档或日志中发现新的对局战史。".into();
-                            }
-                            this.state.bump_motion();
-                            cx.notify();
-                        }))
-                        .child("立即扫描 Mod 战史"),
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .child("在「08 数据与设置」统一管理游戏内原生 HUD 模组与战史导入"),
                 )
                 .when(has_hidden_runs, |row| {
                     row.child(
@@ -1074,8 +1014,8 @@ fn render_empty_detail_panel(app: &AtlasApp, p: Palette, cx: &mut Context<AtlasA
                             .id("rh-empty-clear-filters")
                             .cursor_pointer()
                             .px(px(14.))
-                            .py(px(8.))
-                            .rounded(px(10.))
+                            .py(px(6.))
+                            .rounded(px(9.))
                             .bg(p.info_soft)
                             .border_1()
                             .border_color(p.info)
@@ -1098,16 +1038,18 @@ fn render_empty_detail_panel(app: &AtlasApp, p: Palette, cx: &mut Context<AtlasA
 
 fn render_guide_feature_tile(code: &str, title: &str, desc: &str, p: Palette) -> Div {
     div()
+        .relative()
         .flex_1()
         .min_w_0()
-        .p(px(12.))
-        .rounded(px(10.))
+        .p(px(13.))
+        .rounded(px(12.))
         .bg(p.card_alt)
         .border_1()
         .border_color(p.border)
         .flex()
         .flex_col()
         .gap(px(6.))
+        .child(motion::vektor_top_rim(0.0, p.comet_accent, 12.0))
         .child(
             div()
                 .flex()
@@ -1248,7 +1190,7 @@ fn render_run_detail_panel(
         .child(render_section_c_build_wall(app, run, p, cx))
         .child(div().w_full().h(px(1.)).bg(p.border))
         // Section D — 经过楼层与击杀首领时间轴总结表
-        .child(render_section_d_floors_table(run, p))
+        .child(render_section_d_floors_table(app, run, p))
         // 附注（若存在）
         .when(!run.notes.trim().is_empty(), |col| {
             col.child(
@@ -1274,10 +1216,7 @@ fn render_section_a_header(
     p: Palette,
     cx: &mut Context<AtlasApp>,
 ) -> Div {
-    let char_icon = app
-        .state
-        .char_icon_path_for(run.character_id as u32)
-        .cloned();
+    let char_icon = app.state.char_image(run.character_id as u32);
     let (_, out_fg, out_bg, out_border) = outcome_pill_style(&run.outcome, p);
     let outcome_zh = run.outcome.display_zh();
     let seed_display = if run.seed.trim().is_empty() {
@@ -1294,6 +1233,7 @@ fn render_section_a_header(
         "日志降级"
     };
     let privacy_on = app.state.run_export_privacy_mask;
+    let export_busy = app.state.run_export_busy;
 
     div()
         .w_full()
@@ -1436,22 +1376,32 @@ fn render_section_a_header(
                 )
                 .child(
                     div()
-                        .id("rh-export-summary-png")
-                        .cursor_pointer()
+                        .id("rh-export-png")
+                        .cursor(if export_busy {
+                            CursorStyle::Arrow
+                        } else {
+                            CursorStyle::PointingHand
+                        })
                         .px(px(14.))
                         .py(px(7.))
                         .rounded(px(9.))
-                        .bg(p.accent)
+                        .bg(if export_busy { p.accent_soft } else { p.accent })
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(p.on_accent)
+                        .text_color(if export_busy { p.accent } else { p.on_accent })
                         .whitespace_nowrap()
-                        .hover(|s| s.bg(p.accent_hover))
-                        .on_click(cx.listener(|this, _, _w, cx| {
-                            this.state.export_selected_run_summary_png();
-                            cx.notify();
-                        }))
-                        .child("导出总结长图 PNG"),
+                        .when(!export_busy, |btn| {
+                            btn.hover(|s| s.bg(p.accent_hover)).on_click(cx.listener(
+                                |this, _, _w, cx| {
+                                    this.trigger_export_run_summary_png(cx);
+                                },
+                            ))
+                        })
+                        .child(if export_busy {
+                            "导出长图中..."
+                        } else {
+                            "导出总结长图 PNG"
+                        }),
                 ),
         )
 }
@@ -1501,7 +1451,7 @@ fn render_section_b_stats_matrix(run: &RunRecord, p: Palette) -> Div {
         .flex()
         .flex_col()
         .gap(px(10.))
-        // 区块标题行（可选星象房概率胶囊）
+        // 区块标题行（带精密编号标签 + 可选星象房概率胶囊）
         .child(
             div()
                 .flex()
@@ -1512,10 +1462,23 @@ fn render_section_b_stats_matrix(run: &RunRecord, p: Palette) -> Div {
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text)
-                        .child("结束时全属性数值矩阵"),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(motion::vektor_status_pill(
+                            "01 · STATS",
+                            p.accent,
+                            p.accent_soft,
+                            p.accent,
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child("结束时全属性数值矩阵"),
+                        ),
                 )
                 .child(
                     div()
@@ -1569,6 +1532,7 @@ fn render_section_b_stats_matrix(run: &RunRecord, p: Palette) -> Div {
 
 fn render_stat_cell(label_zh: &str, code: &str, value: String, value_fg: Rgba, p: Palette) -> Div {
     div()
+        .relative()
         .flex_1()
         .min_w_0()
         .px(px(10.))
@@ -1577,10 +1541,20 @@ fn render_stat_cell(label_zh: &str, code: &str, value: String, value_fg: Rgba, p
         .bg(p.card_alt)
         .border_1()
         .border_color(p.border)
+        .overflow_hidden()
         .flex()
         .flex_col()
         .justify_between()
         .gap(px(4.))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(1.))
+                .bg(p.hairline),
+        )
         .child(
             div()
                 .flex()
@@ -1598,8 +1572,12 @@ fn render_stat_cell(label_zh: &str, code: &str, value: String, value_fg: Rgba, p
                 )
                 .child(
                     div()
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .px(px(4.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(p.card)
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::BOLD)
                         .text_color(p.text_muted)
                         .child(code.to_string()),
                 ),
@@ -1640,7 +1618,13 @@ fn render_section_c_build_wall(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(7.))
+                        .child(motion::vektor_status_pill(
+                            "02 · BUILD",
+                            p.info,
+                            p.info_soft,
+                            p.info,
+                        ))
                         .child(
                             div()
                                 .text_sm()
@@ -1709,7 +1693,7 @@ fn render_run_item_tile(
     cx: &mut Context<AtlasApp>,
 ) -> impl IntoElement {
     let item_id = it.id;
-    let icon_path = app.state.icon_path_for(it.id).cloned();
+    let icon_img = app.state.item_image(it.id);
     let (q_fg, q_bg) = p.quality_colors(it.quality);
     let q_label = Palette::quality_label(it.quality);
     let is_first = it.first_time_collected;
@@ -1765,8 +1749,8 @@ fn render_run_item_tile(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(match icon_path {
-                            Some(path) => img(path)
+                        .child(match icon_img {
+                            Some(icon) => img(icon)
                                 .w(px(28.))
                                 .h(px(28.))
                                 .object_fit(ObjectFit::Contain)
@@ -1885,7 +1869,7 @@ fn render_accessories_bar(
                     row.child(div().text_xs().text_color(p.text_muted).child("无"))
                 })
                 .children(trinkets.iter().map(|t| {
-                    let t_icon = app.state.trinket_icon_path_for(t.id).cloned();
+                    let t_icon = app.state.trinket_image(t.id);
                     div()
                         .px(px(8.))
                         .py(px(4.))
@@ -1897,9 +1881,9 @@ fn render_accessories_bar(
                         .flex_row()
                         .items_center()
                         .gap(px(5.))
-                        .when_some(t_icon, |r, path| {
+                        .when_some(t_icon, |r, icon| {
                             r.child(
-                                img(path)
+                                img(icon)
                                     .w(px(18.))
                                     .h(px(18.))
                                     .object_fit(ObjectFit::Contain),
@@ -1945,16 +1929,71 @@ fn render_accessories_bar(
                 .when(pockets.is_empty(), |row| {
                     row.child(div().text_xs().text_color(p.text_muted).child("空"))
                 })
-                .children(
-                    pockets.iter().map(|pk| {
-                        motion::vektor_status_pill(pk.clone(), p.info, p.info_soft, p.info)
-                    }),
-                ),
+                .children(pockets.iter().map(|pk| {
+                    let pk_icon = resolve_pocket_image(app, pk);
+                    div()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(999.))
+                        .bg(p.info_soft)
+                        .border_1()
+                        .border_color(p.info)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .when_some(pk_icon, |r, icon| {
+                            r.child(
+                                img(icon)
+                                    .w(px(16.))
+                                    .h(px(16.))
+                                    .flex_shrink_0()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.info)
+                                .child(pk.clone()),
+                        )
+                })),
         )
 }
 
+fn resolve_pocket_image(app: &AtlasApp, pk: &str) -> Option<Arc<Image>> {
+    let lower = pk.trim().to_ascii_lowercase();
+    if !lower.is_empty() {
+        if let Some(u) = app.state.catalog.unlockables.iter().find(|u| {
+            u.name_zh.eq_ignore_ascii_case(pk.trim())
+                || u.name_en.eq_ignore_ascii_case(pk.trim())
+                || pk.contains(&u.name_zh)
+        }) {
+            if let Some(icon) = app
+                .state
+                .unlockable_image(&u.id, u.category, u.numeric_id)
+            {
+                return Some(icon);
+            }
+        }
+    }
+    let cat = if pk.contains("胶囊") || pk.contains("药丸") || lower.contains("pill") {
+        UnlockableCategory::Pill
+    } else if pk.contains("符文")
+        || pk.contains("魂石")
+        || lower.contains("rune")
+        || lower.contains("soul")
+    {
+        UnlockableCategory::RuneSoul
+    } else {
+        UnlockableCategory::CardTarot
+    };
+    app.state.unlockable_image("", cat, 0)
+}
+
 /// Section D — 经过楼层与击杀首领时间轴总结表
-fn render_section_d_floors_table(run: &RunRecord, p: Palette) -> Div {
+fn render_section_d_floors_table(app: &AtlasApp, run: &RunRecord, p: Palette) -> Div {
     let total_floors = run.floors.len();
 
     div()
@@ -1973,10 +2012,23 @@ fn render_section_d_floors_table(run: &RunRecord, p: Palette) -> Div {
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text)
-                        .child("经过楼层与击杀首领时间轴"),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(motion::vektor_status_pill(
+                            "03 · TIMELINE",
+                            p.warning,
+                            p.warning_soft,
+                            p.warning,
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child("经过楼层与击杀首领时间轴"),
+                        ),
                 )
                 .child(
                     div()
@@ -2074,12 +2126,18 @@ fn render_section_d_floors_table(run: &RunRecord, p: Palette) -> Div {
                 // 逐层交替行
                 .children(run.floors.iter().enumerate().map(|(idx, floor)| {
                     let is_last = idx + 1 == total_floors;
-                    render_floor_timeline_row(idx, floor, is_last, p)
+                    render_floor_timeline_row(app, idx, floor, is_last, p)
                 })),
         )
 }
 
-fn render_floor_timeline_row(idx: usize, floor: &RunFloorVisit, is_last: bool, p: Palette) -> Div {
+fn render_floor_timeline_row(
+    app: &AtlasApp,
+    idx: usize,
+    floor: &RunFloorVisit,
+    is_last: bool,
+    p: Palette,
+) -> Div {
     let row_bg = if idx % 2 == 0 { p.card } else { p.card_alt };
     let entered_text = format_run_duration(floor.entered_secs as u64);
     let curse = floor.curse_zh.trim();
@@ -2186,23 +2244,57 @@ fn render_floor_timeline_row(idx: usize, floor: &RunFloorVisit, is_last: bool, p
                 .when(floor.bosses.is_empty(), |box_el| {
                     box_el.child(div().text_xs().text_color(p.text_muted).child("—"))
                 })
-                .children(floor.bosses.iter().map(|b| render_boss_kill_pill(b, p))),
+                .children(
+                    floor
+                        .bosses
+                        .iter()
+                        .map(|b| render_boss_kill_pill(app, b, p)),
+                ),
         )
 }
 
-fn render_boss_kill_pill(boss: &RunBossKill, p: Palette) -> Div {
+fn render_boss_kill_pill(app: &AtlasApp, boss: &RunBossKill, p: Palette) -> Div {
     let ts = format_run_duration(boss.killed_secs as u64);
     let label = if boss.is_major_mark {
         format!("★ {} · {}", boss.name_zh, ts)
     } else {
         format!("{} · {}", boss.name_zh, ts)
     };
+    let boss_icon = app.state.boss_image_from_entity(boss.boss_id, boss.variant);
 
-    if boss.is_major_mark {
-        motion::vektor_status_pill(label, p.accent, p.accent_soft, p.warning)
+    let (fg, bg, border) = if boss.is_major_mark {
+        (p.accent, p.accent_soft, p.warning)
     } else {
-        motion::vektor_status_pill(label, p.text, p.card, p.border_strong)
-    }
+        (p.text, p.card, p.border_strong)
+    };
+
+    div()
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(999.))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.))
+        .when_some(boss_icon, |r, icon| {
+            r.child(
+                img(icon)
+                    .w(px(18.))
+                    .h(px(18.))
+                    .flex_shrink_0()
+                    .object_fit(ObjectFit::Contain),
+            )
+        })
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(label),
+        )
 }
 
 // ============================================================================
@@ -2210,7 +2302,7 @@ fn render_boss_kill_pill(boss: &RunBossKill, p: Palette) -> Div {
 // ============================================================================
 
 fn render_avatar_box(
-    icon_path: Option<PathBuf>,
+    icon_img: Option<Arc<Image>>,
     fallback_name: &str,
     box_px: f32,
     img_px: f32,
@@ -2233,8 +2325,8 @@ fn render_avatar_box(
         .flex()
         .items_center()
         .justify_center()
-        .child(match icon_path {
-            Some(path) => img(path)
+        .child(match icon_img {
+            Some(icon) => img(icon)
                 .w(px(img_px))
                 .h(px(img_px))
                 .object_fit(ObjectFit::Contain)

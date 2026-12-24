@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,7 @@ use crate::run_history::{
     format_unix_yyyy_mm_dd_hh_mm, merge_run_records, parse_lua_mod_save_payload, RunRecord,
 };
 use crate::save_parser::MarkCompletion;
+use crate::steam_locator::{read_windows_reg_string, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
 /// 本工具内置伴生 HUD Mod 的固定目录名。
 pub const HUD_MOD_FOLDER_NAME: &str = "isaac_atlas_hud";
@@ -33,6 +35,10 @@ pub struct ModEnvironmentStatus {
     pub mods_dir: Option<PathBuf>,
     pub mod_installed: bool,
     pub mod_installed_version: Option<String>,
+    #[serde(default)]
+    pub bundled_mod_version: Option<String>,
+    #[serde(default)]
+    pub mod_update_available: bool,
     pub mcm_installed: bool,
     pub mods_enabled_in_options: Option<bool>,
     pub sync_file_path: Option<PathBuf>,
@@ -111,8 +117,17 @@ pub fn find_isaac_game_dir_in_libraries(libraries: &[PathBuf]) -> Option<PathBuf
     None
 }
 
-/// 自动探测本机《以撒的结合：重生》安装目录（支持 Windows 注册表、C..G 常见盘符与 `libraryfolders.vdf`）。
+static DETECTED_ISAAC_GAME_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// 自动探测本机《以撒的结合：重生》安装目录（进程内 `OnceLock` 缓存，避免重复扫盘）。
 pub fn detect_isaac_game_dir() -> Option<PathBuf> {
+    DETECTED_ISAAC_GAME_DIR
+        .get_or_init(detect_isaac_game_dir_uncached)
+        .clone()
+}
+
+/// 无缓存实时探测本机《以撒的结合：重生》安装目录（支持纯 Win32 FFI 注册表、C..G 常见盘符与 `libraryfolders.vdf`）。
+pub fn detect_isaac_game_dir_uncached() -> Option<PathBuf> {
     let mut steam_roots: Vec<PathBuf> = Vec::new();
     let mut seen_roots: HashSet<String> = HashSet::new();
 
@@ -123,24 +138,20 @@ pub fn detect_isaac_game_dir() -> Option<PathBuf> {
         }
     };
 
-    // 1. Windows 注册表读取 SteamPath / InstallPath
-    for (reg_key, reg_val) in [
-        (r"HKCU\Software\Valve\Steam", "SteamPath"),
-        (r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
-        (r"HKLM\SOFTWARE\Valve\Steam", "InstallPath"),
+    // 1. 纯 Win32 FFI 读取 Windows 注册表 SteamPath / InstallPath（零子进程、无 cmd 弹窗）
+    for (hkey_root, subkey, reg_val) in [
+        (HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Valve\Steam",
+            "InstallPath",
+        ),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
     ] {
-        if let Ok(output) = std::process::Command::new("reg.exe")
-            .args(["query", reg_key, "/v", reg_val])
-            .output()
-        {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                if let Some((_, rhs)) = text.split_once("REG_SZ") {
-                    let p = PathBuf::from(rhs.trim());
-                    if p.is_dir() {
-                        push_root(p);
-                    }
-                }
+        if let Some(val) = read_windows_reg_string(hkey_root, subkey, reg_val) {
+            let p = PathBuf::from(val.trim());
+            if p.is_dir() {
+                push_root(p);
             }
         }
     }
@@ -234,8 +245,10 @@ pub fn inspect_mod_environment_for_game_dir(
     docs_dir: Option<&Path>,
 ) -> ModEnvironmentStatus {
     let mods_enabled_in_options = read_enable_mods_option_from_docs(docs_dir);
+    let bundled_mod_version = bundled_mod_dir.and_then(read_mod_metadata_version);
     let Some(gdir) = game_dir.filter(|p| p.is_dir()) else {
         return ModEnvironmentStatus {
+            bundled_mod_version,
             mods_enabled_in_options,
             last_sync_summary: "未检测到《以撒的结合》游戏目录，请手动指定安装路径".to_string(),
             ..Default::default()
@@ -251,6 +264,10 @@ pub fn inspect_mod_environment_for_game_dir(
         None
     };
 
+    let mod_update_available = mod_installed
+        && bundled_mod_version.is_some()
+        && mod_installed_version != bundled_mod_version;
+
     let mcm_installed = detect_mcm_in_mods_dir(&mods_dir);
     let sync_candidate = hud_dir.join(HUD_SYNC_LUA_FILENAME);
     let sync_file_path = if sync_candidate.is_file() {
@@ -259,11 +276,10 @@ pub fn inspect_mod_environment_for_game_dir(
         None
     };
 
-    let bundled_version = bundled_mod_dir.and_then(read_mod_metadata_version);
     let last_sync_summary = build_sync_summary(
         mod_installed,
         mod_installed_version.as_deref(),
-        bundled_version.as_deref(),
+        bundled_mod_version.as_deref(),
         sync_file_path.as_deref(),
     );
 
@@ -272,6 +288,8 @@ pub fn inspect_mod_environment_for_game_dir(
         mods_dir: Some(mods_dir),
         mod_installed,
         mod_installed_version,
+        bundled_mod_version,
+        mod_update_available,
         mcm_installed,
         mods_enabled_in_options,
         sync_file_path,
@@ -385,6 +403,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         let entry = entry.map_err(|e| format!("遍历目录失败：{e}"))?;
         let src_path = entry.path();
         let file_name = entry.file_name();
+        // 严禁覆盖玩家目录中已同步生成的 isaac_atlas_sync.lua
+        if file_name
+            .to_string_lossy()
+            .eq_ignore_ascii_case(HUD_SYNC_LUA_FILENAME)
+        {
+            continue;
+        }
         let dst_path = dst.join(&file_name);
         if src_path.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
@@ -485,6 +510,25 @@ pub fn sync_save_snapshot_to_mod(
     Ok(sync_path)
 }
 
+/// 局内 HUD 缺失困难标记用的 2 字符紧凑灰机简称，防止半透明矩形卡片横向溢出。
+fn mark_kind_hud_short_zh(mk: MarkKind) -> &'static str {
+    match mk {
+        MarkKind::MomsHeart => "妈心",
+        MarkKind::Isaac => "以撒",
+        MarkKind::Satan => "撒但",
+        MarkKind::BossRush => "BR",
+        MarkKind::BlueBaby => "蓝人",
+        MarkKind::Lamb => "羔羊",
+        MarkKind::MegaSatan => "超撒",
+        MarkKind::Greedier => "贪婪",
+        MarkKind::Hush => "死寂",
+        MarkKind::Delirium => "百变",
+        MarkKind::Mother => "母亲",
+        MarkKind::Beast => "祸兽",
+        MarkKind::AllHard => "全标",
+    }
+}
+
 fn render_sync_lua_table(
     updated_at: &str,
     analysis: &AnalysisReport,
@@ -522,7 +566,7 @@ fn render_sync_lua_table(
     }
     out.push_str("  },\n");
 
-    // 各角色剩余未拿的困难通关标记中文名（按游戏原生 PlayerType 0..=40 索引，直接匹配 player:GetPlayerType()）
+    // 各角色剩余未拿的困难通关标记紧凑简称（按游戏原生 PlayerType 0..=40 索引，直接匹配 player:GetPlayerType()）
     out.push_str("  missing_marks = {\n");
     for ptype in 0..=40u32 {
         let Some(cid) = map_player_subtype_to_character_id(ptype) else {
@@ -535,11 +579,11 @@ fn render_sync_lua_table(
                     ch.marks.get(mk).copied().unwrap_or(MarkCompletion::NotBeaten)
                         != MarkCompletion::Hard
                 })
-                .map(|mk| mk.display_zh())
+                .map(|mk| mark_kind_hud_short_zh(*mk))
                 .collect(),
             None => MarkKind::ALL_POST_IT
                 .iter()
-                .map(|mk| mk.display_zh())
+                .map(|mk| mark_kind_hud_short_zh(*mk))
                 .collect(),
         };
         out.push_str(&format!("    [{ptype}] = {{ "));
@@ -707,6 +751,17 @@ mod tests {
         assert!(lua.contains("missing_marks = {"));
         assert!(lua.contains("[0] = {"));
         assert!(lua.contains("[31] = {")); // 堕化游魂 PlayerType 31
+        // 验证紧凑 2 字灰机简称，绝不输出超长全称
+        for short in [
+            "妈心", "以撒", "撒但", "BR", "蓝人", "羔羊", "超撒", "贪婪", "死寂", "百变", "母亲",
+            "祸兽",
+        ] {
+            assert!(
+                lua.contains(&format!("\"{short}\"")),
+                "缺少紧凑标记简称: {short}"
+            );
+        }
+        assert!(!lua.contains("妈妈的心脏 / 它还活着！"));
         assert!(lua.contains("item_names = {"));
         assert!(lua.contains("[105] = \""));
         assert!(lua.contains(r#"解锁 \"谷底石\" (Q4)"#));
@@ -723,20 +778,52 @@ mod tests {
     fn installs_inspects_and_uninstalls_only_hud_mod_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let bundled = tmp.path().join("bundled_mod");
-        fs::create_dir_all(bundled.join("resources")).unwrap();
+        fs::create_dir_all(bundled.join("resources").join("gfx").join("ui")).unwrap();
         fs::write(
             bundled.join("metadata.xml"),
+            "<metadata><name>IsaacAtlas HUD</name><version>0.5.0</version></metadata>",
+        )
+        .unwrap();
+        fs::write(bundled.join("main.lua"), "-- main lua v0.5.0").unwrap();
+        fs::write(
+            bundled
+                .join("resources")
+                .join("gfx")
+                .join("ui")
+                .join("atlas_box.anm2"),
+            "<AnimatedActor/>",
+        )
+        .unwrap();
+        fs::write(
+            bundled
+                .join("resources")
+                .join("gfx")
+                .join("ui")
+                .join("atlas_pixel.png"),
+            b"PNGDATA",
+        )
+        .unwrap();
+        // 即使源目录误含同步文件，安装更新也绝不能覆盖目标目录的 isaac_atlas_sync.lua
+        fs::write(bundled.join(HUD_SYNC_LUA_FILENAME), "return { stale = true }").unwrap();
+
+        let game_dir = tmp.path().join("game");
+        let existing_hud = game_dir.join("mods").join(HUD_MOD_FOLDER_NAME);
+        let other_mod = game_dir.join("mods").join("external_item_descriptions_836319872");
+        let mcm_mod = game_dir.join("mods").join("mod_config_menu_pure_2681875787");
+        fs::create_dir_all(&existing_hud).unwrap();
+        fs::create_dir_all(&other_mod).unwrap();
+        fs::create_dir_all(&mcm_mod).unwrap();
+        fs::write(
+            existing_hud.join("metadata.xml"),
             "<metadata><name>IsaacAtlas HUD</name><version>0.4.0</version></metadata>",
         )
         .unwrap();
-        fs::write(bundled.join("main.lua"), "-- main lua").unwrap();
-        fs::write(bundled.join("resources").join("font.fnt"), "font").unwrap();
-
-        let game_dir = tmp.path().join("game");
-        let other_mod = game_dir.join("mods").join("external_item_descriptions_836319872");
-        let mcm_mod = game_dir.join("mods").join("mod_config_menu_pure_2681875787");
-        fs::create_dir_all(&other_mod).unwrap();
-        fs::create_dir_all(&mcm_mod).unwrap();
+        fs::write(existing_hud.join("main.lua"), "-- old main lua").unwrap();
+        fs::write(
+            existing_hud.join(HUD_SYNC_LUA_FILENAME),
+            "return { updated_at = \"2026-01-01 00:00\" }",
+        )
+        .unwrap();
         fs::write(other_mod.join("main.lua"), "-- other mod").unwrap();
 
         let docs_dir = tmp.path().join("docs");
@@ -744,14 +831,41 @@ mod tests {
         fs::create_dir_all(&rep_plus_docs).unwrap();
         fs::write(rep_plus_docs.join("options.ini"), "[Options]\nEnableMods=1\n").unwrap();
 
+        // 更新前应检测到 mod_update_available = true
+        let before =
+            inspect_mod_environment_for_game_dir(Some(&game_dir), Some(&bundled), Some(&docs_dir));
+        assert!(before.mod_installed);
+        assert_eq!(before.mod_installed_version.as_deref(), Some("0.4.0"));
+        assert_eq!(before.bundled_mod_version.as_deref(), Some("0.5.0"));
+        assert!(before.mod_update_available);
+
         let installed_dir = install_or_update_hud_mod(&bundled, &game_dir).unwrap();
         assert!(installed_dir.join("main.lua").is_file());
-        assert!(installed_dir.join("resources").join("font.fnt").is_file());
+        assert!(installed_dir
+            .join("resources")
+            .join("gfx")
+            .join("ui")
+            .join("atlas_box.anm2")
+            .is_file());
+        assert!(installed_dir
+            .join("resources")
+            .join("gfx")
+            .join("ui")
+            .join("atlas_pixel.png")
+            .is_file());
+        // 玩家同步快照文件必须保持原样
+        assert_eq!(
+            fs::read_to_string(installed_dir.join(HUD_SYNC_LUA_FILENAME)).unwrap(),
+            "return { updated_at = \"2026-01-01 00:00\" }"
+        );
 
+        // 更新后版本一致，mod_update_available 应为 false
         let status =
             inspect_mod_environment_for_game_dir(Some(&game_dir), Some(&bundled), Some(&docs_dir));
         assert!(status.mod_installed);
-        assert_eq!(status.mod_installed_version.as_deref(), Some("0.4.0"));
+        assert_eq!(status.mod_installed_version.as_deref(), Some("0.5.0"));
+        assert_eq!(status.bundled_mod_version.as_deref(), Some("0.5.0"));
+        assert!(!status.mod_update_available);
         assert!(status.mcm_installed);
         assert_eq!(status.mods_enabled_in_options, Some(true));
 

@@ -1622,11 +1622,17 @@ function Run-AppApply {
                 if (-not (Test-Path -LiteralPath $dstModDir)) {
                     New-Item -ItemType Directory -Force -Path $dstModDir | Out-Null
                 }
-                $modFiles = @(Get-ChildItem -LiteralPath $srcModDir -File)
+                $modFiles = @(Get-ChildItem -LiteralPath $srcModDir -Recurse -File)
                 foreach ($mf in $modFiles) {
-                    Copy-Item -LiteralPath $mf.FullName -Destination (Join-Path $dstModDir $mf.Name) -Force
+                    $relMod = $mf.FullName.Substring($srcModDir.Length).TrimStart('\', '/')
+                    $dstMod = Join-Path $dstModDir $relMod
+                    $dstModParent = Split-Path -Parent $dstMod
+                    if ($dstModParent -and -not (Test-Path -LiteralPath $dstModParent)) {
+                        New-Item -ItemType Directory -Force -Path $dstModParent | Out-Null
+                    }
+                    Copy-Item -LiteralPath $mf.FullName -Destination $dstMod -Force
                 }
-                Write-Output "[cold-update] 已同步内置原生 HUD 模组文件 $($modFiles.Count) 个至 $dstModDir。"
+                Write-Output "[cold-update] 已递归同步内置原生 HUD 模组文件 $($modFiles.Count) 个至 $dstModDir。"
             }
         } catch {
             Write-Output "[cold-update][回滚] 写入新版失败，正在自动还原旧版本：$($_.Exception.Message)"

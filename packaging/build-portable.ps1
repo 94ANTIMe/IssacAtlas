@@ -55,17 +55,23 @@ try {
         Copy-Item "crates\isaac-atlas-desktop\target\release\isaac-atlas-desktop.exe" (Join-Path $Stage "isaac-atlas-desktop.exe")
     }
 
-    # 3. 附带随包原生 HUD Lua Mod（mods/isaac_atlas_hud，接入前置 MCM 2494192799）
+    # 3. 附带随包超轻量原生 HUD Lua Mod（递归包含 resources/gfx/ui/ 透明卡片微贴图，接入前置 MCM 2494192799）
     $ModSrcDir = Join-Path $Root "mods\isaac_atlas_hud"
     if (Test-Path -LiteralPath (Join-Path $ModSrcDir "main.lua")) {
-        Write-Host "3. 附带原生 HUD Lua 模组：$ModSrcDir ..."
+        Write-Host "3. 附带原生 HUD Lua 模组（含透明卡片微贴图）：$ModSrcDir ..."
         $StageMod = Join-Path $Stage "mods\isaac_atlas_hud"
         New-Item -ItemType Directory -Force -Path $StageMod | Out-Null
-        foreach ($mf in @("metadata.xml", "main.lua")) {
-            $mPath = Join-Path $ModSrcDir $mf
-            if (Test-Path -LiteralPath $mPath) {
-                Copy-Item -LiteralPath $mPath -Destination (Join-Path $StageMod $mf) -Force
+        $modFiles = @(Get-ChildItem -LiteralPath $ModSrcDir -Recurse -File | Where-Object {
+            $_.Name -ine "isaac_atlas_sync.lua" -and $_.Extension -ine ".dat"
+        })
+        foreach ($mf in $modFiles) {
+            $relMod = $mf.FullName.Substring($ModSrcDir.Length).TrimStart('\', '/')
+            $dstMod = Join-Path $StageMod $relMod
+            $dstModParent = Split-Path -Parent $dstMod
+            if ($dstModParent -and -not (Test-Path -LiteralPath $dstModParent)) {
+                New-Item -ItemType Directory -Force -Path $dstModParent | Out-Null
             }
+            Copy-Item -LiteralPath $mf.FullName -Destination $dstMod -Force
         }
     }
 
@@ -185,10 +191,10 @@ try {
         app_version         = $appVer
         published_at        = (Get-Date).ToString("yyyy-MM-dd")
         release_notes       = @(
-            "游戏内实时雷达全面升级为原生 Lua Mod HUD（随便携包附带 mods/isaac_atlas_hud，软件内一键安装/同步/卸载），接入 Steam 前置 Mod Config Menu (2494192799) 实时调节坐标、缩放、透明度与开关",
-            "新增独立「06 对局战史」页面：每局结束自动采集全部最终数值、道具构筑、饰品携带物、经过楼层与击杀首领，展示精美总结表并支持一键导出隐私脱敏长图 PNG",
-            "融合 MotionHarness CzC8bNie 精密工作台视觉与动效风格重构全局排版（保留羊皮纸/天使房/恶魔房三主题与插画），消除存档工坊、反查向导、角色标记、成就与推荐页全部大块空白",
-            "深度稳定性与后端性能优化：彻底移除易引发 DWM 卡顿的 Win32 悬浮窗，修复 DS5 异步 HID 栈内存崩溃与 tasklist 轮询卡顿，所有磁盘探测移至后台线程池并新增 O(1) 过滤缓存"
+            "彻底根治进游戏狂闪黑框与局内卡顿：核心层全部 reg.exe 改为纯 Win32 注册表 API（零子进程）；原生 HUD Lua Mod v0.5.0 重构为极轻量透明长方形小卡片（1Hz 缓存、零渲染帧 GC、支持 F8 显隐与 Boss 房自动隐藏，绝不超屏）",
+            "原版游戏真实素材深度换肤 + 毛躁典雅视觉升级：基于原版 emptyscreen/10_cathedral/09_sheol 地砖与天使/撒但雕像圣门构建全屏毛躁底板，新增「曜石暗夜 Vektor」典雅深色主题，去掉总览主页切换横幅，并在设置页支持一键切换「左侧边栏 ↔ 全局顶部悬浮胶囊栏（含当前存档下拉浮层与快捷切主题）」",
+            "全站图标零死角预加载补齐：全量 1,050+ 图标（含新解包的 97 项胶囊/塔罗牌/符文魂石/特殊掉落物真实像素图标）常驻内存 Arc<Image> 零闪烁秒开，补齐刷池未解锁区、对局战史 Boss/角色筛选、角色标记、目标反查向导与成就/挑战全部图标",
+            "全局架构丝滑跟手优化与统一 Mod 中心：所有 Mod 按钮唯一归拢至「数据与设置」并全面异步化 + 全局悬浮 Toast 明确反馈；移除 24-48 卡并发动画、全屏/每卡 Canvas 与每帧 717 道具深拷贝，点哪哪秒开"
         )
         portable_zip_url    = $ghZipUrl
         portable_zip_sha256 = $zipSha

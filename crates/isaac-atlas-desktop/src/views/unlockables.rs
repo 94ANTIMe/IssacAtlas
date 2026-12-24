@@ -166,12 +166,19 @@ impl AtlasApp {
                                     .filter(|u| u.category == cat && u.unlocked == Some(true))
                                     .count();
                                 let active = cat_filter == Some(cat);
+                                let cat_icon = self.state.unlockable_image("", cat, 0);
+                                let ratio = if total_c == 0 {
+                                    0.0
+                                } else {
+                                    (unl_c as f32 / total_c as f32).clamp(0.0, 1.0)
+                                };
                                 div()
                                     .id(SharedString::from(format!("unl-kpi-{cat:?}")))
+                                    .relative()
                                     .flex_1()
-                                    .min_w(px(110.))
+                                    .min_w(px(118.))
                                     .cursor_pointer()
-                                    .p(px(10.))
+                                    .p(px(11.))
                                     .rounded(px(12.))
                                     .bg(if active { p.card_selected } else { p.card_alt })
                                     .border_1()
@@ -188,14 +195,39 @@ impl AtlasApp {
                                     }))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.))
+                                    .gap(px(5.))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(if active { p.accent } else { p.text })
-                                            .truncate()
-                                            .child(cat.display_zh()),
+                                            .absolute()
+                                            .top_0()
+                                            .left(px(10.))
+                                            .right(px(10.))
+                                            .h(px(1.))
+                                            .bg(p.hairline),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .when_some(cat_icon, |r, icon| {
+                                                r.child(
+                                                    img(icon)
+                                                        .w(px(20.))
+                                                        .h(px(20.))
+                                                        .flex_shrink_0()
+                                                        .object_fit(ObjectFit::Contain),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(if active { p.accent } else { p.text })
+                                                    .truncate()
+                                                    .child(cat.display_zh()),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -208,6 +240,23 @@ impl AtlasApp {
                                                 format!("{total_c} 项")
                                             }),
                                     )
+                                    .when(has_save, |box_el| {
+                                        box_el.child(
+                                            div()
+                                                .w_full()
+                                                .h(px(3.))
+                                                .rounded(px(999.))
+                                                .bg(p.card)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(ratio))
+                                                        .rounded(px(999.))
+                                                        .bg(if active { p.accent } else { p.success }),
+                                                ),
+                                        )
+                                    })
                             })),
                     ),
             )
@@ -413,16 +462,19 @@ impl AtlasApp {
     ) -> impl IntoElement {
         let goal = GoalRef::Unlockable(u.id.clone());
         let pinned = self.state.is_goal_pinned(&goal);
-        let (cat_fg, cat_bg, glyph) = match u.category {
-            UnlockableCategory::Trinket => (p.warning, p.warning_soft, "饰"),
-            UnlockableCategory::Pill => (p.info, p.info_soft, "囊"),
-            UnlockableCategory::CardTarot => (p.accent, p.accent_soft, "牌"),
-            UnlockableCategory::RuneSoul => (p.success, p.success_soft, "符"),
-            UnlockableCategory::PickupOther => (p.danger, p.danger_soft, "落"),
+        let (cat_fg, cat_bg) = match u.category {
+            UnlockableCategory::Trinket => (p.warning, p.warning_soft),
+            UnlockableCategory::Pill => (p.info, p.info_soft),
+            UnlockableCategory::CardTarot => (p.accent, p.accent_soft),
+            UnlockableCategory::RuneSoul => (p.success, p.success_soft),
+            UnlockableCategory::PickupOther => (p.danger, p.danger_soft),
         };
 
-        let icon_el: AnyElement = if u.category == UnlockableCategory::Trinket {
-            if let Some(path) = self.state.trinket_icon_path_for(u.numeric_id).cloned() {
+        let icon_el: AnyElement =
+            if let Some(icon) = self
+                .state
+                .unlockable_image(&u.id, u.category, u.numeric_id)
+            {
                 div()
                     .w(px(44.))
                     .h(px(44.))
@@ -434,7 +486,7 @@ impl AtlasApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(img(path).w(px(36.)).h(px(36.)).object_fit(ObjectFit::Contain))
+                    .child(img(icon).w(px(32.)).h(px(32.)).object_fit(ObjectFit::Contain))
                     .into_any_element()
             } else {
                 div()
@@ -448,30 +500,12 @@ impl AtlasApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_sm()
+                    .text_size(px(10.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(cat_fg)
-                    .child(glyph)
+                    .child(u.id.clone())
                     .into_any_element()
-            }
-        } else {
-            div()
-                .w(px(44.))
-                .h(px(44.))
-                .flex_shrink_0()
-                .rounded(px(10.))
-                .bg(cat_bg)
-                .border_1()
-                .border_color(cat_fg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .font_weight(FontWeight::BOLD)
-                .text_color(cat_fg)
-                .child(glyph)
-                .into_any_element()
-        };
+            };
 
         let goal_for_wizard = goal.clone();
         let goal_for_pin = goal;
@@ -587,6 +621,10 @@ impl AtlasApp {
                     )
                     .child(
                         div()
+                            .mt_auto()
+                            .pt(px(6.))
+                            .border_t_1()
+                            .border_color(p.border)
                             .flex()
                             .flex_row()
                             .flex_wrap()

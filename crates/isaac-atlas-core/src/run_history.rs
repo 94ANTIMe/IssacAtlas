@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::analyzer::AnalysisReport;
 use crate::log_radar::{floor_name_zh, map_player_subtype_to_character_id};
-use crate::model::{Catalog, GameVersion, ItemDef, UnlockableCategory};
+use crate::model::{Catalog, GameVersion, ItemDef, MarkKind, UnlockableCategory};
 use crate::save_editor::civil_from_days;
 
 /// 历史战绩上限（超出时自动按时间倒序保留最新 500 局）。
@@ -271,6 +271,25 @@ pub fn is_major_mark_boss(entity_type: u32, variant: u32) -> bool {
         950 => true,         // 教条
         951 => variant == 0, // 祸兽本体（10/20/30/40 为究极天启四骑士）
         _ => false,
+    }
+}
+
+/// 将主要通关标记头目实体 `(boss_id, variant)` 映射为对应的 [`MarkKind`]，
+/// 供战绩列表与 PNG 复盘卡片渲染真实头目图标。
+pub fn boss_mark_kind_from_entity(boss_id: u32, variant: u32) -> Option<MarkKind> {
+    match (boss_id, variant) {
+        (78, 0 | 1) => Some(MarkKind::MomsHeart),    // 妈妈的心脏 / 它还活着！
+        (102, 0) => Some(MarkKind::Isaac),           // 以撒
+        (102, 1) => Some(MarkKind::BlueBaby),        // ???
+        (84, 0) => Some(MarkKind::Satan),            // 撒但
+        (273, 0) => Some(MarkKind::Lamb),            // 羔羊
+        (274 | 275, 0) => Some(MarkKind::MegaSatan), // 超级撒但（一/二阶段）
+        (406, 0 | 1) => Some(MarkKind::Greedier),    // 超级贪婪 / 超级贪婪者
+        (407, 0) => Some(MarkKind::Hush),            // 死寂
+        (412, 0) => Some(MarkKind::Delirium),        // 精神错乱
+        (912, 0) => Some(MarkKind::Mother),          // 母亲
+        (951, 0) => Some(MarkKind::Beast),           // 祸兽本体
+        _ => None,
     }
 }
 
@@ -1301,6 +1320,38 @@ mod tests {
         assert!(!is_major_mark_boss(951, 20));
         assert!(is_major_mark_boss(912, 0));
         assert!(!is_major_mark_boss(20, 0));
+
+        assert_eq!(boss_mark_kind_from_entity(78, 0), Some(MarkKind::MomsHeart));
+        assert_eq!(boss_mark_kind_from_entity(78, 1), Some(MarkKind::MomsHeart));
+        assert_eq!(boss_mark_kind_from_entity(102, 0), Some(MarkKind::Isaac));
+        assert_eq!(boss_mark_kind_from_entity(102, 1), Some(MarkKind::BlueBaby));
+        assert_eq!(boss_mark_kind_from_entity(84, 0), Some(MarkKind::Satan));
+        assert_eq!(boss_mark_kind_from_entity(273, 0), Some(MarkKind::Lamb));
+        assert_eq!(
+            boss_mark_kind_from_entity(274, 0),
+            Some(MarkKind::MegaSatan)
+        );
+        assert_eq!(
+            boss_mark_kind_from_entity(275, 0),
+            Some(MarkKind::MegaSatan)
+        );
+        assert_eq!(
+            boss_mark_kind_from_entity(406, 0),
+            Some(MarkKind::Greedier)
+        );
+        assert_eq!(
+            boss_mark_kind_from_entity(406, 1),
+            Some(MarkKind::Greedier)
+        );
+        assert_eq!(boss_mark_kind_from_entity(407, 0), Some(MarkKind::Hush));
+        assert_eq!(
+            boss_mark_kind_from_entity(412, 0),
+            Some(MarkKind::Delirium)
+        );
+        assert_eq!(boss_mark_kind_from_entity(912, 0), Some(MarkKind::Mother));
+        assert_eq!(boss_mark_kind_from_entity(951, 0), Some(MarkKind::Beast));
+        assert_eq!(boss_mark_kind_from_entity(951, 10), None);
+        assert_eq!(boss_mark_kind_from_entity(20, 0), None);
 
         assert_eq!(curse_mask_to_zh(0), "");
         assert_eq!(curse_mask_to_zh(1 | 4 | 32), "黑暗诅咒 / 迷失诅咒 / 迷惘诅咒");

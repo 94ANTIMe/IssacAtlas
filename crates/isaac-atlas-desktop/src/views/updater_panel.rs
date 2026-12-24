@@ -78,21 +78,105 @@ impl AtlasApp {
                         p.info,
                     )),
             )
-            .child(
+            .child({
+                let items_n = self.state.icon_count_present;
+                let chars_n = self.state.icon_cache_raw.chars.len();
+                let bosses_n = self.state.icon_cache_raw.bosses.len();
+                let trinkets_n = self.state.icon_cache_raw.trinkets.len();
+                let unlockables_n = self.state.icon_cache_raw.unlockables.len();
+                let total_icons = items_n + chars_n + bosses_n + trinkets_n + unlockables_n;
+                let mini_tile = |label: &'static str, val: String, col: Rgba| {
+                    div()
+                        .flex_1()
+                        .min_w(px(74.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .bg(p.card)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(p.text_muted)
+                                .truncate()
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(col)
+                                .truncate()
+                                .child(val),
+                        )
+                };
                 div()
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .child(format!(
-                        "资料规模：道具 {} · 角色 {} · 成就 {} · 图标缓存 {}/{}（角色 {}/34 · 首领 {}/12）",
-                        total_items,
-                        cat.characters.len(),
-                        cat.achievements.len(),
-                        self.state.icon_count_present,
-                        total_items,
-                        self.state.char_icon_paths.len(),
-                        self.state.boss_icon_paths.len(),
-                    )),
-            )
+                    .p(px(10.))
+                    .rounded(px(11.))
+                    .bg(p.card_alt)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .child(format!(
+                                        "资料库：道具 {} · 掉落物 {} · 角色 {} · 成就 {}",
+                                        total_items,
+                                        cat.unlockables.len(),
+                                        cat.characters.len(),
+                                        cat.achievements.len(),
+                                    )),
+                            )
+                            .child(motion::vektor_status_pill(
+                                format!("预载图标 {total_icons} 张"),
+                                p.success,
+                                p.success_soft,
+                                p.success,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(mini_tile(
+                                "道具图标",
+                                format!("{items_n}/{total_items}"),
+                                p.accent,
+                            ))
+                            .child(mini_tile(
+                                "角色图标",
+                                format!("{chars_n}/{}", cat.characters.len()),
+                                p.info,
+                            ))
+                            .child(mini_tile("首领图标", format!("{bosses_n}"), p.danger))
+                            .child(mini_tile("饰品图标", format!("{trinkets_n}"), p.warning))
+                            .child(mini_tile(
+                                "掉落物图标",
+                                format!("{unlockables_n}"),
+                                p.success,
+                            )),
+                    )
+            })
             .child(
                 div()
                     .text_xs()

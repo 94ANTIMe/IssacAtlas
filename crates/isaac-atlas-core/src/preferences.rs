@@ -11,6 +11,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_nav_layout() -> String {
+    "sidebar".to_string()
+}
+
 /// 本机用户偏好（不随分享包分发，不写入公开资料库 SQLite）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppPreferences {
@@ -44,6 +48,8 @@ pub struct AppPreferences {
     pub record_short_resets: bool,
     #[serde(default = "default_true")]
     pub auto_sync_mod_data: bool,
+    #[serde(default = "default_nav_layout")]
+    pub nav_layout: String,
 }
 
 impl Default for AppPreferences {
@@ -67,6 +73,7 @@ impl Default for AppPreferences {
             gamepad_enabled: true,
             record_short_resets: false,
             auto_sync_mod_data: true,
+            nav_layout: default_nav_layout(),
         }
     }
 }
@@ -112,5 +119,12 @@ mod tests {
         assert!(!prefs.record_short_resets);
         assert!(prefs.auto_sync_mod_data);
         assert!(prefs.auto_watch_save);
+        assert_eq!(prefs.nav_layout, "sidebar");
+
+        let mut updated = prefs;
+        updated.nav_layout = "top_capsule".to_string();
+        let serialized = serde_json::to_string(&updated).unwrap();
+        let reloaded: AppPreferences = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(reloaded.nav_layout, "top_capsule");
     }
 }

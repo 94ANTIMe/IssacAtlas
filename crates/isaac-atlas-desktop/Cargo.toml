@@ -1,6 +1,6 @@
 [package]
 name = "isaac-atlas-desktop"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 description = "以撒的结合：忏悔+ 存档分析器桌面端（Rust + GPUI + longbridge/gpui-kit）"

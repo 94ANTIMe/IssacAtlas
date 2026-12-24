@@ -184,8 +184,8 @@ impl AtlasApp {
                                 let iid = item.id;
                                 let (qfg, qbg) = p.quality_colors(item.quality);
                                 let icon_el: AnyElement =
-                                    if let Some(path) = self.state.icon_path_for(iid).cloned() {
-                                        img(path)
+                                    if let Some(icon) = self.state.item_image(iid) {
+                                        img(icon)
                                             .w(px(30.))
                                             .h(px(30.))
                                             .object_fit(ObjectFit::Contain)
@@ -260,24 +260,40 @@ impl AtlasApp {
                             })),
                     )
                 })
-                // 区域 B：同池尚未解锁的道具（点击直达反查前置链）
+                // 区域 B：同池尚未解锁的道具（磨砂红系凹槽，点击直达反查前置链）
                 .when(!group.locked_items.is_empty(), |box_el| {
                     box_el.child(
                         div()
+                            .p(px(10.))
+                            .rounded(px(12.))
+                            .bg(p.danger_soft)
+                            .border_1()
+                            .border_color(p.border)
                             .flex()
                             .flex_col()
-                            .gap(px(6.))
-                            .pt(px(4.))
-                            .border_t_1()
-                            .border_color(p.border)
+                            .gap(px(7.))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.danger)
-                                    .child(format!(
-                                        "同池尚待解锁（{} 件，点击直达前置反查向导）：",
-                                        group.locked_items.len()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.danger)
+                                            .child(format!(
+                                                "同池尚待解锁（{} 件，点击直达前置反查向导）",
+                                                group.locked_items.len()
+                                            )),
+                                    )
+                                    .child(motion::vektor_status_pill(
+                                        "LOCKED",
+                                        p.danger,
+                                        p.card,
+                                        p.danger,
                                     )),
                             )
                             .child(
@@ -290,6 +306,30 @@ impl AtlasApp {
                                         |item| {
                                             let iid = item.id;
                                             let (qfg, qbg) = p.quality_colors(item.quality);
+                                            let lock_icon: AnyElement =
+                                                if let Some(icon) = self.state.item_image(iid) {
+                                                    img(icon)
+                                                        .w(px(24.))
+                                                        .h(px(24.))
+                                                        .flex_shrink_0()
+                                                        .object_fit(ObjectFit::Contain)
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .w(px(24.))
+                                                        .h(px(24.))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(5.))
+                                                        .bg(qbg)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(qfg)
+                                                        .child(format!("{iid}"))
+                                                        .into_any_element()
+                                                };
                                             div()
                                                 .id(SharedString::from(format!(
                                                     "farm-lock-{gidx}-{iid}"
@@ -298,7 +338,7 @@ impl AtlasApp {
                                                 .px(px(9.))
                                                 .py(px(5.))
                                                 .rounded(px(9.))
-                                                .bg(p.danger_soft)
+                                                .bg(p.card)
                                                 .border_1()
                                                 .border_color(p.danger)
                                                 .hover(|s| s.bg(p.card_hover))
@@ -310,7 +350,8 @@ impl AtlasApp {
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap(px(5.))
+                                                .gap(px(6.))
+                                                .child(lock_icon)
                                                 .child(
                                                     div()
                                                         .text_xs()
@@ -405,21 +446,25 @@ impl AtlasApp {
                                     )),
                             ),
                     )
-                    // 效果类型快捷胶囊
+                    // 效果类型快捷胶囊（磨砂凹槽）
                     .child(
                         div()
+                            .p(px(10.))
+                            .rounded(px(12.))
+                            .bg(p.card_alt)
+                            .border_1()
+                            .border_color(p.border)
                             .flex()
                             .flex_row()
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text_muted)
-                                    .child("按效果筛选："),
-                            )
+                            .child(motion::vektor_status_pill(
+                                "EFFECT FILTER",
+                                p.text_secondary,
+                                p.card,
+                                p.border,
+                            ))
                             .child({
                                 let is_all = active_tag.is_none();
                                 div()

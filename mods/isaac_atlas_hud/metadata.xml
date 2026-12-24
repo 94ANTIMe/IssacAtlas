@@ -3,11 +3,11 @@
     <name>IsaacAtlas Native HUD</name>
     <directory>isaac_atlas_hud</directory>
     <id></id>
-    <description>IsaacAtlas 官方配套原生 HUD 与对局战史记录模组。
-- 游戏内原生渲染当前角色缺失困难红标、头目车轮战(20:00)与死寂(30:00)倒计时、置顶目标进度与图鉴首亮(★)飘字提醒
-- 每局结束自动完整采集所有最终数值、全部道具/饰品/携带物、经过楼层与击杀首领并同步至 IsaacAtlas 桌面端
-- 原生接入 Mod Config Menu Pure 中文版 (Steam ID: 2494192799) 实时调整位置、缩放、透明度与各项开关</description>
-    <version>0.4.0</version>
+    <description>IsaacAtlas 超轻量原生长方形半透明 HUD 与对局战史记录模组 (v0.5.0)。
+- 极低开销架构：1Hz 缓存行与预分配颜色对象，渲染帧零 GC 分配，几乎不占用游戏性能
+- 简洁半透明深色长方形小卡片（1px 细边框、固定宽度自动换行、绝不超屏）：显示 BR/HUSH 倒计时、短名缺失红标与置顶目标
+- 支持快捷键（默认 F8）与进 Boss 房自动隐藏，全部参数接入 Mod Config Menu Pure 中文版 (2494192799)</description>
+    <version>0.5.0</version>
     <visibility>Private</visibility>
     <tag id="Lua"/>
     <tag id="Tweaks"/>

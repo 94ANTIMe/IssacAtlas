@@ -55,10 +55,10 @@ pub use log_radar::{
 };
 pub use mod_bridge::{
     collect_mod_saved_runs, collect_mod_saved_runs_from_dirs, detect_isaac_game_dir,
-    escape_lua_string, find_isaac_game_dir_in_libraries, inspect_mod_environment,
-    inspect_mod_environment_for_game_dir, install_or_update_hud_mod, parse_library_folders_vdf,
-    sync_save_snapshot_to_mod, uninstall_hud_mod, ModEnvironmentStatus, HUD_MOD_FOLDER_NAME,
-    HUD_SYNC_LUA_FILENAME,
+    detect_isaac_game_dir_uncached, escape_lua_string, find_isaac_game_dir_in_libraries,
+    inspect_mod_environment, inspect_mod_environment_for_game_dir, install_or_update_hud_mod,
+    parse_library_folders_vdf, sync_save_snapshot_to_mod, uninstall_hud_mod, ModEnvironmentStatus,
+    HUD_MOD_FOLDER_NAME, HUD_SYNC_LUA_FILENAME,
 };
 pub use model::{
     Catalog, GameVersion, ItemState, MarkKind, RouteStrategy, SaveSource, UnlockableCategory,
@@ -66,11 +66,11 @@ pub use model::{
 };
 pub use preferences::AppPreferences;
 pub use run_history::{
-    boss_name_zh, curse_mask_to_zh, difficulty_name_zh, format_unix_yyyy_mm_dd_hh_mm,
-    is_major_mark_boss, load_run_history, merge_run_records, parse_lua_mod_save_payload,
-    parse_lua_run_json, save_run_history, summarize_run_history, RunBossKill, RunFloorVisit,
-    RunHistoryStore, RunHistorySummary, RunItemEntry, RunOutcome, RunRecord, RunStatsSnapshot,
-    RunTrinketEntry, MAX_RUN_HISTORY_RECORDS,
+    boss_mark_kind_from_entity, boss_name_zh, curse_mask_to_zh, difficulty_name_zh,
+    format_unix_yyyy_mm_dd_hh_mm, is_major_mark_boss, load_run_history, merge_run_records,
+    parse_lua_mod_save_payload, parse_lua_run_json, save_run_history, summarize_run_history,
+    RunBossKill, RunFloorVisit, RunHistoryStore, RunHistorySummary, RunItemEntry, RunOutcome,
+    RunRecord, RunStatsSnapshot, RunTrinketEntry, MAX_RUN_HISTORY_RECORDS,
 };
 pub use save_diff::{
     append_timeline_entry, compare_reports, diff_snapshots, load_timeline, CharacterCompareRow,
@@ -86,6 +86,6 @@ pub use save_parser::{
     SaveFormatVersion, SaveSnapshot, SaveStats, SyntheticSaveSpec,
 };
 pub use steam_locator::{
-    discover_in_roots, discover_local_machine, validate_last_selection, DiscoveredAccount,
-    DiscoveryResult, SaveSlotEntry,
+    discover_in_roots, discover_local_machine, read_windows_reg_string, validate_last_selection,
+    DiscoveredAccount, DiscoveryResult, SaveSlotEntry, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
 };

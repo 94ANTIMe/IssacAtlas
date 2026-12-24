@@ -16,13 +16,6 @@ impl AtlasApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut badge_items: Vec<(String, Rgba, Rgba)> = Vec::new();
-        for (_, ch_name, mark, status) in recap.new_marks.iter().take(6) {
-            let tag = match status {
-                MarkCompletion::Hard => format!("{ch_name} · {} (红标)", mark_short_zh(*mark)),
-                _ => format!("{ch_name} · {}", mark_short_zh(*mark)),
-            };
-            badge_items.push((tag, p.danger, p.danger_soft));
-        }
         for (_, name) in recap.new_challenges.iter().take(4) {
             badge_items.push((format!("挑战 {name}"), p.warning, p.warning_soft));
         }
@@ -162,14 +155,59 @@ impl AtlasApp {
                     ),
             )
             .when(
-                !badge_items.is_empty() || !recap.new_collected_items.is_empty(),
+                !recap.new_marks.is_empty()
+                    || !badge_items.is_empty()
+                    || !recap.new_collected_items.is_empty(),
                 |el| {
                     el.child(
                         div()
+                            .p(px(10.))
+                            .rounded(px(12.))
+                            .bg(p.card_alt)
+                            .border_1()
+                            .border_color(p.border)
                             .flex()
                             .flex_row()
                             .flex_wrap()
                             .gap(px(6.))
+                            .children(recap.new_marks.iter().take(6).map(
+                                |&(_, ref ch_name, mark, status)| {
+                                    let tag = match status {
+                                        MarkCompletion::Hard => {
+                                            format!("{ch_name} · {} (红标)", mark_short_zh(mark))
+                                        }
+                                        _ => format!("{ch_name} · {}", mark_short_zh(mark)),
+                                    };
+                                    let boss_icon = self.state.boss_image(mark);
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(999.))
+                                        .bg(p.danger_soft)
+                                        .border_1()
+                                        .border_color(p.danger)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .when_some(boss_icon, |r, icon| {
+                                            r.child(
+                                                img(icon)
+                                                    .w(px(18.))
+                                                    .h(px(18.))
+                                                    .flex_shrink_0()
+                                                    .object_fit(ObjectFit::Contain),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.danger)
+                                                .child(tag),
+                                        )
+                                },
+                            ))
                             .children(
                                 badge_items
                                     .into_iter()
@@ -178,6 +216,7 @@ impl AtlasApp {
                             .children(recap.new_collected_items.iter().take(6).map(
                                 |&(iid, ref name, q)| {
                                     let (qfg, qbg) = p.quality_colors(q);
+                                    let item_icon = self.state.item_image(iid);
                                     div()
                                         .id(SharedString::from(format!("recap-item-{iid}")))
                                         .cursor_pointer()
@@ -185,14 +224,30 @@ impl AtlasApp {
                                         .py(px(3.))
                                         .rounded(px(999.))
                                         .bg(qbg)
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(qfg)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.))
                                         .on_click(cx.listener(move |this, _, _w, cx| {
                                             this.state.selected_item_id = Some(iid);
                                             cx.notify();
                                         }))
-                                        .child(format!("+ 图鉴：{name}"))
+                                        .when_some(item_icon, |r, icon| {
+                                            r.child(
+                                                img(icon)
+                                                    .w(px(20.))
+                                                    .h(px(20.))
+                                                    .flex_shrink_0()
+                                                    .object_fit(ObjectFit::Contain),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(qfg)
+                                                .child(format!("+ 图鉴：{name}")),
+                                        )
                                 },
                             )),
                     )
@@ -390,40 +445,71 @@ impl AtlasApp {
                 p.warning,
             ));
 
-        let stat_tile = |title: &'static str, val: String, sub: &'static str, accent: Rgba| {
-            div()
-                .flex_1()
-                .min_w(px(95.))
-                .p(px(10.))
-                .rounded(px(12.))
-                .bg(p.card_alt)
-                .border_1()
-                .border_color(p.border)
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .truncate()
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(accent)
-                        .child(val),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .truncate()
-                        .child(sub),
-                )
-        };
+        let stat_tile =
+            |code: &'static str, title: &'static str, val: String, sub: &'static str, accent: Rgba| {
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(95.))
+                    .p(px(10.))
+                    .rounded(px(12.))
+                    .bg(p.card_alt)
+                    .border_1()
+                    .border_color(p.border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(1.))
+                            .bg(p.hairline),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(p.card)
+                                    .text_size(px(9.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text_muted)
+                                    .child(code),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(accent)
+                            .child(val),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .truncate()
+                            .child(sub),
+                    )
+            };
 
         let right_card = div()
             .w_full()
@@ -479,18 +565,21 @@ impl AtlasApp {
                     .flex_wrap()
                     .gap(px(8.))
                     .child(stat_tile(
+                        "SHOP",
                         "商店捐款机",
                         format!("{} / 999", st.shop_donation_coins),
                         "999 满档防炸机",
                         p.warning,
                     ))
                     .child(stat_tile(
+                        "GREED",
                         "贪婪捐款机",
                         format!("{} / 1000", st.greed_donation_coins),
                         "1000 解锁店主",
                         p.warning,
                     ))
                     .child(stat_tile(
+                        "EDEN",
                         "伊甸代币",
                         format!("{}", st.eden_tokens),
                         "Eden / 里伊甸",
@@ -504,18 +593,21 @@ impl AtlasApp {
                     .flex_wrap()
                     .gap(px(8.))
                     .child(stat_tile(
+                        "MOMS",
                         "妈心击杀",
                         format!("{}", st.mom_kills),
                         "推进局击杀数",
                         p.success,
                     ))
                     .child(stat_tile(
+                        "DEATH",
                         "死亡次数",
                         format!("{}", st.deaths),
                         "不含复活消耗",
                         p.danger,
                     ))
                     .child(stat_tile(
+                        "STREAK",
                         "当前 / 最高连胜",
                         format!("{} / {}", st.win_streak, st.best_streak),
                         "连续通关记录",

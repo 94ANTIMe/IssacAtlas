@@ -5,13 +5,15 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
+use gpui_kit::Image;
 use isaac_atlas_core::{
     analyze_save, append_timeline_entry, apply_save_patch_bytes, backup_and_write_save_atomic,
-    build_preset_patch, build_uncollected_farming_plan_filtered, clone_save_to_path,
-    collect_mod_saved_runs, compare_reports, create_backup, delete_backup, diff_snapshots,
-    discover_local_machine, extract_item_tags, extract_lua_run_records_from_log,
+    boss_mark_kind_from_entity, build_preset_patch, build_uncollected_farming_plan_filtered,
+    clone_save_to_path, collect_mod_saved_runs, compare_reports, create_backup, delete_backup,
+    diff_snapshots, discover_local_machine, extract_item_tags, extract_lua_run_records_from_log,
     has_catalog_hot_rollback, hot_apply_catalog_file, hot_rollback_catalog,
     inspect_mod_environment, install_or_update_hud_mod, list_backups, list_cold_rollbacks,
     load_catalog_from_file, load_embedded_catalog, load_last_cold_update_status, load_run_history,
@@ -31,7 +33,7 @@ use crate::gamepad::GamepadKind;
 use crate::platform::{
     backups_dir, build_icon_cache as scan_all_icons_once, bundled_mod_source_dir,
     cli_dropped_dat_path, external_catalog_candidate_paths, history_file_path,
-    synced_catalog_path, updates_dir, UpdateScriptOutcome,
+    synced_catalog_path, updates_dir, DecodedIconBank, IconCache, UpdateScriptOutcome,
 };
 use crate::run_summary_card::{
     format_run_duration, render_run_summary_card_png, RunStatsSnapshot as CardStatsSnapshot,
@@ -39,6 +41,36 @@ use crate::run_summary_card::{
     RunSummaryOutcome, RunSummaryTrinket,
 };
 use crate::style::AppTheme;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NavLayout {
+    #[default]
+    Sidebar,
+    TopCapsule,
+}
+
+impl NavLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NavLayout::Sidebar => "sidebar",
+            NavLayout::TopCapsule => "top_capsule",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top_capsule" | "top" | "capsule" => NavLayout::TopCapsule,
+            _ => NavLayout::Sidebar,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            NavLayout::Sidebar => "左侧边栏导航",
+            NavLayout::TopCapsule => "全局顶部悬浮胶囊栏",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -260,6 +292,10 @@ impl DisplayItem {
 pub struct AtlasDesktopState {
     pub active_tab: ActiveTab,
     pub theme: AppTheme,
+    pub nav_layout: NavLayout,
+    pub show_save_popover: bool,
+    pub global_toast: Option<(bool, String, u64)>,
+    pub toast_seq: u64,
     pub motion_epoch: u64,
 
     // 道具筛选与分页
@@ -325,6 +361,7 @@ pub struct AtlasDesktopState {
 
     // 游戏内原生 Lua Mod HUD 桥接与对局战史状态
     pub mod_env: ModEnvironmentStatus,
+    pub mod_busy_action: Option<String>,
     pub mod_action_feedback: Option<(bool, String)>,
     pub run_history: Vec<RunRecord>,
     pub runs_history_path: PathBuf,
@@ -334,17 +371,21 @@ pub struct AtlasDesktopState {
     pub run_search_query: String,
     pub run_hide_short_resets: bool,
     pub run_export_privacy_mask: bool,
+    pub run_export_busy: bool,
     pub run_export_status: Option<(bool, String, Option<PathBuf>)>,
 
     // 实时只读状态与手柄状态（无 Win32 悬浮窗，游戏内由原生 Lua Mod 接管）
     pub radar_tracker: LiveRadarTracker,
+    #[allow(dead_code)]
     pub live_run: LiveRunState,
     pub gamepad_kind: Option<GamepadKind>,
 
-    // 性能缓存（O(1) 道具查找 + 过滤列表记忆化）
+    // 性能缓存（O(1) 道具查找 + Arc 零深拷贝过滤缓存 + 后台轮询 mtime 门控）
     pub data_epoch: u64,
     pub catalog_item_index: HashMap<u32, usize>,
-    pub filtered_items_cache: RefCell<Option<(u64, Vec<DisplayItem>)>>,
+    pub filtered_items_cache: RefCell<Option<(u64, Arc<Vec<DisplayItem>>)>>,
+    pub watched_log_mtime: Option<(SystemTime, u64)>,
+    pub watched_mod_runs_sig: u64,
 
     // 热 / 冷更新中心状态
     pub watched_catalog_mtime: Option<SystemTime>,
@@ -367,12 +408,15 @@ pub struct AtlasDesktopState {
     pub report: Option<AnalysisReport>,
     pub all_pools: Vec<String>,
 
-    // 图标与外部脚本状态
+    // 图标与外部脚本状态（预加载全量内存 Arc<Image> 彻底消除异步闪烁与重绘风暴）
+    pub icon_cache_raw: IconCache,
+    pub icon_bank: DecodedIconBank,
     pub icon_paths: HashMap<u32, PathBuf>,
     pub icon_count_present: usize,
     pub char_icon_paths: HashMap<u32, PathBuf>,
     pub boss_icon_paths: HashMap<MarkKind, PathBuf>,
     pub trinket_icon_paths: HashMap<u32, PathBuf>,
+    pub unlockable_icon_paths: HashMap<String, PathBuf>,
     pub running_update: Option<String>,
     pub update_log: String,
     pub last_update_ok: Option<bool>,
@@ -394,17 +438,20 @@ impl AtlasDesktopState {
             .as_deref()
             .map(AppTheme::from_str)
             .unwrap_or_default();
+        let nav_layout = NavLayout::from_str(&prefs.nav_layout);
 
         let (catalog, catalog_origin) = load_best_catalog();
         let all_pools = collect_all_pools(&catalog);
         let catalog_item_index = build_catalog_item_index(&catalog);
         let item_ids: Vec<u32> = catalog.items.iter().map(|i| i.id).collect();
-        let icon_cache = scan_all_icons_once();
-        let icon_count_present = icon_cache.count_existing_items(&item_ids);
-        let icon_paths = icon_cache.items;
-        let char_icon_paths = icon_cache.chars;
-        let boss_icon_paths = icon_cache.bosses;
-        let trinket_icon_paths = icon_cache.trinkets;
+        let icon_cache_raw = scan_all_icons_once();
+        let icon_bank = DecodedIconBank::load_from_icon_cache(&icon_cache_raw);
+        let icon_count_present = icon_cache_raw.count_existing_items(&item_ids);
+        let icon_paths = icon_cache_raw.items.clone();
+        let char_icon_paths = icon_cache_raw.chars.clone();
+        let boss_icon_paths = icon_cache_raw.bosses.clone();
+        let trinket_icon_paths = icon_cache_raw.trinkets.clone();
+        let unlockable_icon_paths = icon_cache_raw.unlockables.clone();
 
         let discovery = discover_local_machine();
         let expanded_account_id = prefs
@@ -438,6 +485,10 @@ impl AtlasDesktopState {
         let mut state = Self {
             active_tab: ActiveTab::Overview,
             theme,
+            nav_layout,
+            show_save_popover: false,
+            global_toast: None,
+            toast_seq: 0,
             motion_epoch: 1,
             items_view_mode: ItemsViewMode::Browse,
             quality_filter: QualityFilter::All,
@@ -487,6 +538,7 @@ impl AtlasDesktopState {
             timeline,
             show_timeline_modal: false,
             mod_env,
+            mod_busy_action: None,
             mod_action_feedback: None,
             run_history,
             runs_history_path,
@@ -496,6 +548,7 @@ impl AtlasDesktopState {
             run_search_query: String::new(),
             run_hide_short_resets,
             run_export_privacy_mask: true,
+            run_export_busy: false,
             run_export_status: None,
             radar_tracker,
             live_run,
@@ -503,6 +556,8 @@ impl AtlasDesktopState {
             data_epoch: 1,
             catalog_item_index,
             filtered_items_cache: RefCell::new(None),
+            watched_log_mtime: None,
+            watched_mod_runs_sig: 0,
             watched_catalog_mtime,
             checking_app_update: false,
             update_check_result: None,
@@ -520,11 +575,14 @@ impl AtlasDesktopState {
             active_snapshot: None,
             report: None,
             all_pools,
+            icon_cache_raw,
+            icon_bank,
             icon_paths,
             icon_count_present,
             char_icon_paths,
             boss_icon_paths,
             trinket_icon_paths,
+            unlockable_icon_paths,
             running_update: None,
             update_log: "便携包已内置全量 951 张离线图标与原生 HUD Lua Mod，无需在线补图；可在本页检查程序升级或热重载公开资料库。"
                 .into(),
@@ -670,7 +728,7 @@ impl AtlasDesktopState {
         }
     }
 
-    /// 切换游戏环境主题（羊皮纸 / 天使房 / 恶魔房）并持久化偏好。
+    /// 切换游戏环境主题（羊皮纸 / 天使房 / 恶魔房 / 曜石暗夜）并持久化偏好。
     pub fn set_theme(&mut self, theme: AppTheme) {
         if self.theme == theme {
             return;
@@ -678,8 +736,30 @@ impl AtlasDesktopState {
         self.theme = theme;
         self.prefs.preferred_theme = Some(theme.as_str().to_string());
         let _ = self.prefs.save(&self.prefs_path);
-        self.status_message = format!("已切换界面主题：{}", theme.label_zh());
+        let msg = format!("已切换主题：{}", theme.label_zh());
+        self.status_message = msg.clone();
+        self.push_toast(true, msg);
         self.bump_motion();
+    }
+
+    pub fn set_nav_layout(&mut self, layout: NavLayout) {
+        if self.nav_layout == layout {
+            return;
+        }
+        self.nav_layout = layout;
+        self.show_save_popover = false;
+        self.prefs.nav_layout = layout.as_str().to_string();
+        let _ = self.prefs.save(&self.prefs_path);
+        self.push_toast(true, format!("导航布局已切换为：{}", layout.label_zh()));
+    }
+
+    pub fn push_toast(&mut self, ok: bool, msg: impl Into<String>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.global_toast = Some((ok, msg.into(), self.toast_seq));
+    }
+
+    pub fn dismiss_toast(&mut self) {
+        self.global_toast = None;
     }
 
     /// 退出外部导入存档并尝试恢复记忆的本机存档。
@@ -891,11 +971,59 @@ impl AtlasDesktopState {
     pub fn refresh_icon_count(&mut self) {
         let item_ids: Vec<u32> = self.catalog.items.iter().map(|i| i.id).collect();
         let cache = scan_all_icons_once();
+        self.icon_bank = DecodedIconBank::load_from_icon_cache(&cache);
         self.icon_count_present = cache.count_existing_items(&item_ids);
-        self.icon_paths = cache.items;
-        self.char_icon_paths = cache.chars;
-        self.boss_icon_paths = cache.bosses;
-        self.trinket_icon_paths = cache.trinkets;
+        self.icon_paths = cache.items.clone();
+        self.char_icon_paths = cache.chars.clone();
+        self.boss_icon_paths = cache.bosses.clone();
+        self.trinket_icon_paths = cache.trinkets.clone();
+        self.unlockable_icon_paths = cache.unlockables.clone();
+        self.icon_cache_raw = cache;
+    }
+
+    pub fn item_image(&self, id: u32) -> Option<Arc<Image>> {
+        self.icon_bank.item(id)
+    }
+
+    pub fn char_image(&self, char_id: u32) -> Option<Arc<Image>> {
+        self.icon_bank.char_icon(char_id)
+    }
+
+    pub fn boss_image(&self, mark: MarkKind) -> Option<Arc<Image>> {
+        let key = if mark == MarkKind::AllHard {
+            MarkKind::Delirium
+        } else {
+            mark
+        };
+        self.icon_bank.boss(key)
+    }
+
+    pub fn boss_image_from_entity(&self, boss_id: u32, variant: u32) -> Option<Arc<Image>> {
+        boss_mark_kind_from_entity(boss_id, variant).and_then(|mk| self.boss_image(mk))
+    }
+
+    pub fn trinket_image(&self, trinket_id: u32) -> Option<Arc<Image>> {
+        self.icon_bank.trinket(trinket_id)
+    }
+
+    pub fn unlockable_image(&self, unlockable_id: &str, category: UnlockableCategory, numeric_id: u32) -> Option<Arc<Image>> {
+        if category == UnlockableCategory::Trinket {
+            if let Some(im) = self.icon_bank.trinket(numeric_id) {
+                return Some(im);
+            }
+        }
+        let key = unlockable_id.to_ascii_lowercase();
+        if let Some(im) = self.icon_bank.unlockable(&key) {
+            return Some(im);
+        }
+        let fallback_key = match category {
+            UnlockableCategory::Pill => "cat_pill",
+            UnlockableCategory::CardTarot => "cat_card",
+            UnlockableCategory::RuneSoul => "cat_rune",
+            UnlockableCategory::PickupOther => "cat_pickup",
+            UnlockableCategory::Trinket => "cat_pickup",
+        };
+        self.icon_bank.unlockable(fallback_key)
     }
 
     pub fn trinket_icon_path_for(&self, trinket_id: u32) -> Option<&PathBuf> {
@@ -967,7 +1095,7 @@ impl AtlasDesktopState {
         self.mod_env = inspect_mod_environment(bundled_mod_source_dir().as_deref());
     }
 
-    fn pinned_goal_labels_for_mod(&self) -> Vec<String> {
+    pub fn pinned_goal_labels_for_mod(&self) -> Vec<String> {
         self.prefs
             .pinned_goals
             .iter()
@@ -1017,9 +1145,7 @@ impl AtlasDesktopState {
             return;
         }
         let pinned = self.pinned_goal_labels_for_mod();
-        if sync_save_snapshot_to_mod(&game_dir, report, &self.catalog, &pinned).is_ok() {
-            self.refresh_mod_environment();
-        }
+        let _ = sync_save_snapshot_to_mod(&game_dir, report, &self.catalog, &pinned);
     }
 
     pub fn install_or_update_hud_mod_action(&mut self) {
@@ -1225,11 +1351,8 @@ impl AtlasDesktopState {
         list.first().copied()
     }
 
-    pub fn export_selected_run_summary_png(&mut self) {
-        let Some(run) = self.selected_run_record().cloned() else {
-            self.run_export_status = Some((false, "暂无可导出的对局战史记录。".into(), None));
-            return;
-        };
+    pub fn build_selected_run_summary_card_input(&self) -> Option<(RunSummaryCardInput, PathBuf)> {
+        let run = self.selected_run_record()?;
         let export_dir = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("IsaacAtlas")
@@ -1350,7 +1473,8 @@ impl AtlasDesktopState {
                         .map(|b| RunSummaryBossKill {
                             name_zh: b.name_zh.clone(),
                             timestamp_label: format_run_duration(b.killed_secs as u64),
-                            icon_path: None,
+                            icon_path: boss_mark_kind_from_entity(b.boss_id, b.variant)
+                                .and_then(|mk| self.boss_icon_path_for(mk).cloned()),
                         })
                         .collect(),
                 })
@@ -1364,16 +1488,27 @@ impl AtlasDesktopState {
                 .and_then(|s| s.to_str())
                 .map(str::to_string),
         };
+        Some((input, out_path))
+    }
 
+    #[allow(dead_code)]
+    pub fn export_selected_run_summary_png(&mut self) {
+        let Some((input, out_path)) = self.build_selected_run_summary_card_input() else {
+            self.run_export_status = Some((false, "暂无可导出的对局战史记录。".into(), None));
+            self.push_toast(false, "暂无可导出的对局战史记录。");
+            return;
+        };
         match render_run_summary_card_png(&input, &out_path) {
             Ok(saved) => {
                 let msg = format!("已导出对局总结长图 PNG：{}", saved.display());
                 self.status_message = msg.clone();
-                self.run_export_status = Some((true, msg, Some(saved)));
+                self.run_export_status = Some((true, msg.clone(), Some(saved)));
+                self.push_toast(true, msg);
             }
             Err(e) => {
                 let msg = format!("导出对局总结图失败：{e}");
-                self.run_export_status = Some((false, msg, None));
+                self.run_export_status = Some((false, msg.clone(), None));
+                self.push_toast(false, msg);
             }
         }
     }
@@ -1432,12 +1567,12 @@ impl AtlasDesktopState {
         h.finish()
     }
 
-    /// 构造并过滤全部待展示道具列表（O(1) 索引 + 记忆化缓存，重复渲染零开销）。
-    pub fn filtered_items(&self) -> Vec<DisplayItem> {
+    /// 构造并过滤全部待展示道具列表（返回 Arc 零深拷贝，重复渲染 0ms 开销）。
+    pub fn filtered_items_arc(&self) -> Arc<Vec<DisplayItem>> {
         let key = self.compute_item_filter_key();
-        if let Some((cached_key, cached_vec)) = self.filtered_items_cache.borrow().as_ref() {
+        if let Some((cached_key, cached_arc)) = self.filtered_items_cache.borrow().as_ref() {
             if *cached_key == key {
-                return cached_vec.clone();
+                return Arc::clone(cached_arc);
             }
         }
 
@@ -1551,8 +1686,14 @@ impl AtlasDesktopState {
             let qb = b.quality.map(|v| v as i8).unwrap_or(-1);
             qb.cmp(&qa).then_with(|| a.id.cmp(&b.id))
         });
-        *self.filtered_items_cache.borrow_mut() = Some((key, filtered.clone()));
-        filtered
+        let arc = Arc::new(filtered);
+        *self.filtered_items_cache.borrow_mut() = Some((key, Arc::clone(&arc)));
+        arc
+    }
+
+    #[allow(dead_code)]
+    pub fn filtered_items(&self) -> Vec<DisplayItem> {
+        (*self.filtered_items_arc()).clone()
     }
 
     pub fn display_item_by_id(&self, id: u32) -> Option<DisplayItem> {

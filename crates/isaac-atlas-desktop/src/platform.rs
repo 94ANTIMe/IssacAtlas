@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
+use gpui_kit::{Image, ImageFormat};
 use isaac_atlas_core::{MarkKind, DEFAULT_GITHUB_RELEASE_API_URL};
 
 #[cfg(windows)]
@@ -70,6 +72,8 @@ pub struct IconCache {
     pub chars: HashMap<u32, PathBuf>,
     pub bosses: HashMap<MarkKind, PathBuf>,
     pub trinkets: HashMap<u32, PathBuf>,
+    pub unlockables: HashMap<String, PathBuf>,
+    pub themes: HashMap<String, PathBuf>,
 }
 
 impl IconCache {
@@ -79,6 +83,143 @@ impl IconCache {
             .iter()
             .filter(|id| self.items.contains_key(id))
             .count()
+    }
+}
+
+/// 将单张 PNG / WebP / JPEG 文件读入内存为 `Arc<Image>`（供首帧零闪烁预加载缓存与主题纹理复用）。
+pub fn load_image_from_path(path: &Path) -> Option<Arc<Image>> {
+    let ext = path.extension()?.to_str()?;
+    let format = if ext.eq_ignore_ascii_case("png") {
+        ImageFormat::Png
+    } else if ext.eq_ignore_ascii_case("webp") {
+        ImageFormat::Webp
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        ImageFormat::Jpeg
+    } else {
+        return None;
+    };
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+/// 全量预加载进内存的 `Arc<Image>` 图标库（约 1050 张小图仅占 ~2.3 MB 内存）。
+///
+/// 传给 `img(arc_img)` 后首帧即可同步上屏，彻底消除空白占位闪烁与 24–96× 异步 `cx.notify()` 重绘风暴。
+#[derive(Clone, Default)]
+pub struct DecodedIconBank {
+    pub items: HashMap<u32, Arc<Image>>,
+    pub chars: HashMap<u32, Arc<Image>>,
+    pub bosses: HashMap<MarkKind, Arc<Image>>,
+    pub trinkets: HashMap<u32, Arc<Image>>,
+    pub unlockables: HashMap<String, Arc<Image>>,
+}
+
+impl std::fmt::Debug for DecodedIconBank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodedIconBank")
+            .field("items", &self.items.len())
+            .field("chars", &self.chars.len())
+            .field("bosses", &self.bosses.len())
+            .field("trinkets", &self.trinkets.len())
+            .field("unlockables", &self.unlockables.len())
+            .finish()
+    }
+}
+
+impl DecodedIconBank {
+    /// 一次性将 `IconCache` 索引到的全部图标字节读入内存为 `Arc<Image>`（适合在后台线程启动预热）。
+    pub fn load_from_icon_cache(cache: &IconCache) -> Self {
+        let mut items = HashMap::with_capacity(cache.items.len());
+        for (&id, path) in &cache.items {
+            if let Some(image) = load_image_from_path(path) {
+                items.insert(id, image);
+            }
+        }
+
+        let mut chars = HashMap::with_capacity(cache.chars.len());
+        for (&id, path) in &cache.chars {
+            if let Some(image) = load_image_from_path(path) {
+                chars.insert(id, image);
+            }
+        }
+
+        let mut bosses = HashMap::with_capacity(cache.bosses.len());
+        for (&mark, path) in &cache.bosses {
+            if let Some(image) = load_image_from_path(path) {
+                bosses.insert(mark, image);
+            }
+        }
+
+        let mut trinkets = HashMap::with_capacity(cache.trinkets.len());
+        for (&id, path) in &cache.trinkets {
+            if let Some(image) = load_image_from_path(path) {
+                trinkets.insert(id, image);
+            }
+        }
+
+        let mut unlockables = HashMap::with_capacity(cache.unlockables.len());
+        for (key, path) in &cache.unlockables {
+            if let Some(image) = load_image_from_path(path) {
+                unlockables.insert(key.clone(), image);
+            }
+        }
+
+        Self {
+            items,
+            chars,
+            bosses,
+            trinkets,
+            unlockables,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn item(&self, id: u32) -> Option<Arc<Image>> {
+        self.items.get(&id).cloned()
+    }
+
+    #[allow(dead_code)]
+    pub fn char_icon(&self, id: u32) -> Option<Arc<Image>> {
+        self.chars.get(&id).cloned()
+    }
+
+    #[allow(dead_code)]
+    pub fn boss(&self, mark: MarkKind) -> Option<Arc<Image>> {
+        self.bosses.get(&mark).cloned()
+    }
+
+    #[allow(dead_code)]
+    pub fn trinket(&self, id: u32) -> Option<Arc<Image>> {
+        self.trinkets.get(&id).cloned()
+    }
+
+    #[allow(dead_code)]
+    pub fn unlockable(&self, key: &str) -> Option<Arc<Image>> {
+        self.unlockables
+            .get(key)
+            .or_else(|| self.unlockables.get(&key.to_ascii_lowercase()))
+            .cloned()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+            && self.chars.is_empty()
+            && self.bosses.is_empty()
+            && self.trinkets.is_empty()
+            && self.unlockables.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub fn total_loaded(&self) -> usize {
+        self.items.len()
+            + self.chars.len()
+            + self.bosses.len()
+            + self.trinkets.len()
+            + self.unlockables.len()
     }
 }
 
@@ -111,6 +252,40 @@ fn scan_icon_dir_once(dir: &Path) -> HashMap<String, PathBuf> {
     map
 }
 
+/// 将主题材质目录内 `<stem>.png` / `<stem>.webp` / `<stem>.jpg` 扫描为 stem -> PathBuf（优先级：PNG > WebP > JPEG）。
+fn scan_theme_dir_once(dir: &Path) -> HashMap<String, PathBuf> {
+    let mut ranked: HashMap<String, (u8, PathBuf)> = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return HashMap::new();
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let rank = if ext.eq_ignore_ascii_case("png") {
+            3u8
+        } else if ext.eq_ignore_ascii_case("webp") {
+            2u8
+        } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+            1u8
+        } else {
+            continue;
+        };
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let key = stem.to_ascii_lowercase();
+        match ranked.get(&key) {
+            Some((existing_rank, _)) if *existing_rank >= rank => {}
+            _ => {
+                ranked.insert(key, (rank, path));
+            }
+        }
+    }
+    ranked.into_iter().map(|(k, (_, p))| (k, p)).collect()
+}
+
 fn merge_numeric_icon_dir(target: &mut HashMap<u32, PathBuf>, dir: &Path) {
     for (stem, path) in scan_icon_dir_once(dir) {
         if let Ok(id) = stem.parse::<u32>() {
@@ -125,23 +300,25 @@ fn merge_named_icon_dir(target: &mut HashMap<String, PathBuf>, dir: &Path) {
     }
 }
 
-/// 扫描一对图标根目录（`primary` 优先，`fallback` 兜底）构建完整 `IconCache`。
-pub fn build_icon_cache_from_roots(primary: &Path, fallback: Option<&Path>) -> IconCache {
-    let mut cache = IconCache::default();
-    let mut roots: Vec<&Path> = vec![primary];
-    if let Some(fb) = fallback {
-        if fb != primary {
-            roots.push(fb);
-        }
+fn merge_theme_dir(target: &mut HashMap<String, PathBuf>, dir: &Path) {
+    for (stem, path) in scan_theme_dir_once(dir) {
+        target.entry(stem).or_insert(path);
     }
+}
 
+/// 按优先级合并多个候选图标根目录构建完整 `IconCache`（靠前目录严格优先于靠后目录）。
+pub fn build_icon_cache_from_root_list(roots: &[PathBuf]) -> IconCache {
+    let mut cache = IconCache::default();
     let mut boss_by_key: HashMap<String, PathBuf> = HashMap::new();
+
     for root in roots {
         merge_numeric_icon_dir(&mut cache.items, root);
         merge_numeric_icon_dir(&mut cache.chars, &root.join("chars"));
         merge_numeric_icon_dir(&mut cache.chars, &root.join("characters"));
         merge_named_icon_dir(&mut boss_by_key, &root.join("bosses"));
         merge_numeric_icon_dir(&mut cache.trinkets, &root.join("trinkets"));
+        merge_named_icon_dir(&mut cache.unlockables, &root.join("unlockables"));
+        merge_theme_dir(&mut cache.themes, &root.join("themes"));
     }
 
     for mark in MarkKind::ALL_POST_IT {
@@ -157,12 +334,59 @@ pub fn build_icon_cache_from_roots(primary: &Path, fallback: Option<&Path>) -> I
     cache
 }
 
-/// 一次性扫描 `exe_dir/icons` 与 `%LOCALAPPDATA%\IsaacAtlas\icons`（含 `chars`/`characters`/`bosses`/`trinkets`），
-/// 构建全量图标缓存（单次扫描仅需数次 `read_dir`，耗时通常 < 3ms）。
+/// 扫描一对图标根目录（`primary` 优先，`fallback` 兜底）构建完整 `IconCache`。
+pub fn build_icon_cache_from_roots(primary: &Path, fallback: Option<&Path>) -> IconCache {
+    let mut roots: Vec<PathBuf> = vec![primary.to_path_buf()];
+    if let Some(fb) = fallback {
+        if fb != primary {
+            roots.push(fb.to_path_buf());
+        }
+    }
+    build_icon_cache_from_root_list(&roots)
+}
+
+/// 枚举所有按优先级排序的图标根目录（便携包 `exe_dir/icons` > 开发工作区 `dist/.../icons` 与 `assets/bundled_icons` > `%LOCALAPPDATA%\IsaacAtlas\icons`）。
+pub fn icon_search_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !roots.iter().any(|existing| existing == &p) {
+            roots.push(p);
+        }
+    };
+
+    let exe = exe_dir();
+    push_unique(exe.join("icons"));
+
+    for ancestor in exe.ancestors().skip(1).take(5) {
+        push_unique(
+            ancestor
+                .join("dist")
+                .join("IsaacAtlas-win64-portable")
+                .join("icons"),
+        );
+        push_unique(ancestor.join("assets").join("bundled_icons"));
+    }
+
+    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    push_unique(
+        manifest_root
+            .join("dist")
+            .join("IsaacAtlas-win64-portable")
+            .join("icons"),
+    );
+    push_unique(manifest_root.join("assets").join("bundled_icons"));
+
+    push_unique(local_cache_icons_dir());
+    roots
+}
+
+/// 一次性扫描便携包、工作区回退目录与 `%LOCALAPPDATA%\IsaacAtlas\icons`（含 `chars`/`characters`/`bosses`/`trinkets`/`unlockables`/`themes`），
+/// 构建全量图标缓存（单次扫描仅需数次 `read_dir`，耗时通常 < 4ms）。
 pub fn build_icon_cache() -> IconCache {
-    let portable = exe_dir().join("icons");
-    let local = local_cache_icons_dir();
-    build_icon_cache_from_roots(&portable, Some(&local))
+    let roots = icon_search_roots();
+    build_icon_cache_from_root_list(&roots)
 }
 
 /// 在指定目录中查找 `<item_id>.png` 或 `<item_id>.webp`（优先 PNG）。
@@ -1021,8 +1245,12 @@ mod tests {
         let fallback = base.join("fallback");
         std::fs::create_dir_all(primary.join("chars")).unwrap();
         std::fs::create_dir_all(primary.join("bosses")).unwrap();
+        std::fs::create_dir_all(primary.join("unlockables")).unwrap();
+        std::fs::create_dir_all(primary.join("themes")).unwrap();
         std::fs::create_dir_all(fallback.join("characters")).unwrap();
         std::fs::create_dir_all(fallback.join("trinkets")).unwrap();
+        std::fs::create_dir_all(fallback.join("unlockables")).unwrap();
+        std::fs::create_dir_all(fallback.join("themes")).unwrap();
 
         std::fs::write(primary.join("1.webp"), b"w").unwrap();
         std::fs::write(primary.join("1.png"), b"p").unwrap();
@@ -1032,6 +1260,10 @@ mod tests {
         std::fs::write(fallback.join("characters").join("1.png"), b"c1").unwrap();
         std::fs::write(primary.join("bosses").join("delirium.png"), b"b").unwrap();
         std::fs::write(fallback.join("trinkets").join("42.png"), b"t42").unwrap();
+        std::fs::write(primary.join("unlockables").join("Card_0_Fool.png"), b"u1").unwrap();
+        std::fs::write(fallback.join("unlockables").join("cat_pill.webp"), b"u2").unwrap();
+        std::fs::write(primary.join("themes").join("Parchment_BG.png"), b"th1").unwrap();
+        std::fs::write(fallback.join("themes").join("obsidian_bg.webp"), b"th2").unwrap();
 
         let cache = build_icon_cache_from_roots(&primary, Some(&fallback));
         assert_eq!(cache.items.get(&1), Some(&primary.join("1.png")));
@@ -1050,6 +1282,30 @@ mod tests {
             cache.trinkets.get(&42),
             Some(&fallback.join("trinkets").join("42.png"))
         );
+        assert_eq!(
+            cache.unlockables.get("card_0_fool"),
+            Some(&primary.join("unlockables").join("Card_0_Fool.png"))
+        );
+        assert_eq!(
+            cache.unlockables.get("cat_pill"),
+            Some(&fallback.join("unlockables").join("cat_pill.webp"))
+        );
+        assert_eq!(
+            cache.themes.get("parchment_bg"),
+            Some(&primary.join("themes").join("Parchment_BG.png"))
+        );
+        assert_eq!(
+            cache.themes.get("obsidian_bg"),
+            Some(&fallback.join("themes").join("obsidian_bg.webp"))
+        );
+
+        let bank = DecodedIconBank::load_from_icon_cache(&cache);
+        assert_eq!(bank.items.len(), 2);
+        assert_eq!(bank.chars.len(), 2);
+        assert_eq!(bank.bosses.len(), 2); // Delirium + AllHard (mapped to delirium)
+        assert_eq!(bank.trinkets.len(), 1);
+        assert_eq!(bank.unlockables.len(), 2);
+        assert!(bank.unlockable("CARD_0_FOOL").is_some());
 
         let _ = std::fs::remove_dir_all(&base);
     }

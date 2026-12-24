@@ -167,7 +167,7 @@ pub fn build_recap_card_payload(
         theme: match state.theme {
             AppTheme::Parchment => "parchment".into(),
             AppTheme::AngelRoom => "angel_room".into(),
-            AppTheme::DevilRoom => "devil_room".into(),
+            AppTheme::DevilRoom | AppTheme::VektorObsidian => "devil_room".into(),
         },
         mode_badge,
         title,

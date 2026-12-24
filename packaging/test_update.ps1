@@ -597,12 +597,15 @@ exit 0
     Write-Utf8NoBom (Join-Path $coldAppDir "README.md") "OLD_README"
     Write-Utf8NoBom (Join-Path $coldPkgStage "isaac-atlas-desktop.exe") "NEW_EXE_V020"
     Write-Utf8NoBom (Join-Path $coldPkgStage "README.md") "NEW_README"
-    New-Item -ItemType Directory -Force -Path (Join-Path $coldPkgStage "icons\chars"), (Join-Path $coldPkgStage "icons\trinkets"), (Join-Path $coldPkgStage "mods\isaac_atlas_hud") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $coldPkgStage "icons\chars"), (Join-Path $coldPkgStage "icons\trinkets"), (Join-Path $coldPkgStage "icons\themes"), (Join-Path $coldPkgStage "icons\unlockables"), (Join-Path $coldPkgStage "mods\isaac_atlas_hud\resources\gfx\ui") | Out-Null
     Write-Utf8NoBom (Join-Path $coldPkgStage "icons\1.png") "PNG_ITEM_1"
     Write-Utf8NoBom (Join-Path $coldPkgStage "icons\chars\0.png") "PNG_CHAR_0"
     Write-Utf8NoBom (Join-Path $coldPkgStage "icons\trinkets\1.png") "PNG_TRINKET_1"
-    Write-Utf8NoBom (Join-Path $coldPkgStage "mods\isaac_atlas_hud\main.lua") "-- mod v0.4.0"
-    Write-Utf8NoBom (Join-Path $coldPkgStage "mods\isaac_atlas_hud\metadata.xml") "<metadata><version>0.4.0</version></metadata>"
+    Write-Utf8NoBom (Join-Path $coldPkgStage "icons\themes\parchment_bg.png") "PNG_THEME_PARCHMENT"
+    Write-Utf8NoBom (Join-Path $coldPkgStage "icons\unlockables\cat_pill.png") "PNG_UNLOCKABLE_PILL"
+    Write-Utf8NoBom (Join-Path $coldPkgStage "mods\isaac_atlas_hud\main.lua") "-- mod v0.5.0"
+    Write-Utf8NoBom (Join-Path $coldPkgStage "mods\isaac_atlas_hud\metadata.xml") "<metadata><version>0.5.0</version></metadata>"
+    Write-Utf8NoBom (Join-Path $coldPkgStage "mods\isaac_atlas_hud\resources\gfx\ui\atlas_box.anm2") "<AnimatedActor/>"
     $coldZip = Join-Path $TempRoot "IsaacAtlas-v0.2.0-test.zip"
     Compress-Archive -Path "$coldPkgStage\*" -DestinationPath $coldZip -Force
 
@@ -627,8 +630,11 @@ exit 0
     Assert-True (Test-Path (Join-Path $coldAppDir "icons\1.png")) "app-apply 自动代入包内道具图标 icons/1.png"
     Assert-True (Test-Path (Join-Path $coldAppDir "icons\chars\0.png")) "app-apply 自动代入包内角色图标 icons/chars/0.png"
     Assert-True (Test-Path (Join-Path $coldAppDir "icons\trinkets\1.png")) "app-apply 自动代入包内饰品图标 icons/trinkets/1.png"
+    Assert-True (Test-Path (Join-Path $coldAppDir "icons\themes\parchment_bg.png")) "app-apply 自动代入原版主题底纹 icons/themes/parchment_bg.png"
+    Assert-True (Test-Path (Join-Path $coldAppDir "icons\unlockables\cat_pill.png")) "app-apply 自动代入掉落物图标 icons/unlockables/cat_pill.png"
     Assert-True (Test-Path (Join-Path $coldAppDir "mods\isaac_atlas_hud\main.lua")) "app-apply 自动代入内置原生 HUD Mod main.lua"
     Assert-True (Test-Path (Join-Path $coldAppDir "mods\isaac_atlas_hud\metadata.xml")) "app-apply 自动代入内置原生 HUD Mod metadata.xml"
+    Assert-True (Test-Path (Join-Path $coldAppDir "mods\isaac_atlas_hud\resources\gfx\ui\atlas_box.anm2")) "app-apply 递归代入 Mod 透明矩形卡片资源 atlas_box.anm2"
     $rbDirs = @(Get-ChildItem -LiteralPath $coldUpdDir -Directory | Where-Object { $_.Name -like "rollback_*" })
     Assert-True ($rbDirs.Count -ge 1) "app-apply 已自动创建旧版冷回滚快照目录"
     Assert-True (Test-Path (Join-Path $coldUpdDir "last_cold_update.json")) "app-apply 已写入 last_cold_update.json 状态"
