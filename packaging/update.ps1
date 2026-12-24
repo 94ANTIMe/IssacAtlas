@@ -1580,8 +1580,9 @@ function Run-AppApply {
         } | ConvertTo-Json -Depth 3
         Write-Utf8NoBomFile -Path (Join-Path $rbDir "rollback_meta.json") -Content $rbMeta
 
-        # 替换公开文件；若中途任意失败立即自动回滚！
+        # 替换公开文件并自动代入包内内置 icons/；若中途任意失败立即自动回滚！
         $copiedCount = 0
+        $iconsCopied = 0
         try {
             foreach ($rel in $managedFiles) {
                 $src = Join-Path $sourceRoot $rel
@@ -1593,6 +1594,27 @@ function Run-AppApply {
                 }
                 Copy-Item -LiteralPath $src -Destination $dst -Force
                 $copiedCount++
+            }
+            $srcIconsDir = Join-Path $sourceRoot "icons"
+            if (Test-Path -LiteralPath $srcIconsDir -PathType Container) {
+                $dstIconsDir = Join-Path $BaseDir "icons"
+                if (-not (Test-Path -LiteralPath $dstIconsDir)) {
+                    New-Item -ItemType Directory -Force -Path $dstIconsDir | Out-Null
+                }
+                $iconFiles = @(Get-ChildItem -LiteralPath $srcIconsDir -Recurse -File | Where-Object {
+                    $_.Extension -ieq ".png" -or $_.Extension -ieq ".webp"
+                })
+                foreach ($ic in $iconFiles) {
+                    $relIcon = $ic.FullName.Substring($srcIconsDir.Length).TrimStart('\', '/')
+                    $dstIcon = Join-Path $dstIconsDir $relIcon
+                    $dstIconParent = Split-Path -Parent $dstIcon
+                    if ($dstIconParent -and -not (Test-Path -LiteralPath $dstIconParent)) {
+                        New-Item -ItemType Directory -Force -Path $dstIconParent | Out-Null
+                    }
+                    Copy-Item -LiteralPath $ic.FullName -Destination $dstIcon -Force
+                    $iconsCopied++
+                }
+                Write-Output "[cold-update] 已自动代入内置图标 $iconsCopied 张至 $dstIconsDir。"
             }
         } catch {
             Write-Output "[cold-update][回滚] 写入新版失败，正在自动还原旧版本：$($_.Exception.Message)"
@@ -1607,7 +1629,8 @@ function Run-AppApply {
             throw
         }
 
-        $msg = "冷更新成功：已替换 $copiedCount 个程序/公开文件，旧版本已快照备份至 $rbDir。"
+        $iconNote = if ($iconsCopied -gt 0) { "，并已自动代入内置图标 $iconsCopied 张" } else { "" }
+        $msg = "冷更新成功：已替换 $copiedCount 个程序/公开文件$iconNote，旧版本已快照备份至 $rbDir。"
         Write-ColdUpdateStatusJson -Dir $updDir -Success $true -Action "apply" -FromVer $FromVersion -ToVer $ToVersion -Message $msg -RollbackPath $rbDir
         Write-Output "[cold-update] $msg"
 

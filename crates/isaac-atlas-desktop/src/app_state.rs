@@ -15,9 +15,16 @@ use isaac_atlas_core::{
     parse_save_file, restore_backup, validate_candidate_catalog, validate_last_selection,
     AnalysisReport, AnalyzedItem, AppPreferences, BackupRecord, Catalog, ChecklistLayout,
     ColdRollbackEntry, DiscoveryResult, EditorPreset, EffectTag, FarmingGuideReport, GameVersion,
-    GoalRef, ItemState, LastColdUpdateStatus, MarkCompletion, MarkKind, ParsedEffectQuery,
-    ProgressTimelineEntry, RouteStrategy, RunRecapDiff, SaveComparisonReport, SavePatch,
-    SaveSnapshot, SaveSource, SaveStats, UnlockableCategory, UpdateCheckResult, CHALLENGES,
+    GoalRef, ItemState, LastColdUpdateStatus, LiveRadarTracker, LiveRunState, MarkCompletion,
+    MarkKind, ParsedEffectQuery, ProgressTimelineEntry, RouteStrategy, RunRecapDiff,
+    SaveComparisonReport, SavePatch, SaveSnapshot, SaveSource, SaveStats, UnlockableCategory,
+    UpdateCheckResult, CHALLENGES,
+};
+
+use crate::gamepad::GamepadKind;
+use crate::overlay::{
+    check_options_ini_exclusive_fullscreen, disable_exclusive_fullscreen_in_options_ini,
+    GameWindowInfo,
 };
 
 use crate::platform::{
@@ -89,6 +96,7 @@ pub enum PlannerViewMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompanionViewMode {
+    LiveRadar,
     PinnedGaps,
     Routes,
 }
@@ -293,11 +301,20 @@ pub struct AtlasDesktopState {
     pub timeline: Vec<ProgressTimelineEntry>,
     pub show_timeline_modal: bool,
 
-    // 迷你伴侣窗状态
+    // 迷你伴侣 / 游戏内实时雷达覆层与手柄状态
     pub companion_topmost: bool,
     pub companion_rec_index: usize,
     pub companion_mode: CompanionViewMode,
     pub companion_pinned_index: usize,
+    pub radar_tracker: LiveRadarTracker,
+    pub live_run: LiveRunState,
+    pub overlay_open: bool,
+    pub overlay_interactive: bool,
+    pub overlay_focus_idx: usize,
+    pub last_game_window: Option<GameWindowInfo>,
+    pub exclusive_fullscreen_opt: Option<(PathBuf, bool)>,
+    pub gamepad_kind: Option<GamepadKind>,
+    pub gamepad_r1_ready: bool,
 
     // 热 / 冷更新中心状态
     pub watched_catalog_mtime: Option<SystemTime>,
@@ -371,11 +388,10 @@ impl AtlasDesktopState {
         let watched_catalog_mtime = fs::metadata(synced_catalog_path())
             .ok()
             .and_then(|m| m.modified().ok());
-        let default_companion_mode = if prefs.pinned_goals.is_empty() {
-            CompanionViewMode::Routes
-        } else {
-            CompanionViewMode::PinnedGaps
-        };
+        let default_companion_mode = CompanionViewMode::LiveRadar;
+        let radar_tracker = LiveRadarTracker::new();
+        let exclusive_fullscreen_opt = check_options_ini_exclusive_fullscreen();
+        let live_run = radar_tracker.state.clone();
 
         let mut state = Self {
             active_tab: ActiveTab::Overview,
@@ -432,6 +448,15 @@ impl AtlasDesktopState {
             companion_rec_index: 0,
             companion_mode: default_companion_mode,
             companion_pinned_index: 0,
+            radar_tracker,
+            live_run,
+            overlay_open: false,
+            overlay_interactive: false,
+            overlay_focus_idx: 0,
+            last_game_window: None,
+            exclusive_fullscreen_opt,
+            gamepad_kind: None,
+            gamepad_r1_ready: false,
             watched_catalog_mtime,
             checking_app_update: false,
             update_check_result: None,
@@ -857,6 +882,48 @@ impl AtlasDesktopState {
     pub fn toggle_recap_privacy_mask(&mut self) {
         self.prefs.recap_export_privacy_mask = !self.prefs.recap_export_privacy_mask;
         let _ = self.prefs.save(&self.prefs_path);
+    }
+
+    pub fn poll_live_radar(&mut self) -> bool {
+        let changed = self.radar_tracker.poll(
+            self.isaac_running,
+            self.report.as_ref(),
+            &self.catalog,
+        );
+        if changed {
+            self.live_run = self.radar_tracker.state.clone();
+        }
+        changed
+    }
+
+    pub fn toggle_overlay_auto_attach(&mut self) {
+        self.prefs.overlay_auto_attach = !self.prefs.overlay_auto_attach;
+        let _ = self.prefs.save(&self.prefs_path);
+    }
+
+    pub fn toggle_overlay_click_through(&mut self) {
+        self.prefs.overlay_click_through = !self.prefs.overlay_click_through;
+        let _ = self.prefs.save(&self.prefs_path);
+    }
+
+    pub fn toggle_gamepad_enabled(&mut self) {
+        self.prefs.gamepad_enabled = !self.prefs.gamepad_enabled;
+        let _ = self.prefs.save(&self.prefs_path);
+    }
+
+    pub fn fix_exclusive_fullscreen(&mut self) {
+        if let Some((path, _)) = self.exclusive_fullscreen_opt.clone() {
+            match disable_exclusive_fullscreen_in_options_ini(&path) {
+                Ok(()) => {
+                    self.exclusive_fullscreen_opt = Some((path, false));
+                    self.status_message =
+                        "已将 options.ini 切换为无边框全屏（UseExclusiveFullscreen=0），重启游戏后游戏内覆层即可稳定叠加。".into();
+                }
+                Err(e) => {
+                    self.last_error = Some(e);
+                }
+            }
+        }
     }
 
     pub fn parsed_item_query(&self) -> ParsedEffectQuery {

@@ -597,6 +597,10 @@ exit 0
     Write-Utf8NoBom (Join-Path $coldAppDir "README.md") "OLD_README"
     Write-Utf8NoBom (Join-Path $coldPkgStage "isaac-atlas-desktop.exe") "NEW_EXE_V020"
     Write-Utf8NoBom (Join-Path $coldPkgStage "README.md") "NEW_README"
+    New-Item -ItemType Directory -Force -Path (Join-Path $coldPkgStage "icons\chars"), (Join-Path $coldPkgStage "icons\trinkets") | Out-Null
+    Write-Utf8NoBom (Join-Path $coldPkgStage "icons\1.png") "PNG_ITEM_1"
+    Write-Utf8NoBom (Join-Path $coldPkgStage "icons\chars\0.png") "PNG_CHAR_0"
+    Write-Utf8NoBom (Join-Path $coldPkgStage "icons\trinkets\1.png") "PNG_TRINKET_1"
     $coldZip = Join-Path $TempRoot "IsaacAtlas-v0.2.0-test.zip"
     Compress-Archive -Path "$coldPkgStage\*" -DestinationPath $coldZip -Force
 
@@ -618,6 +622,9 @@ exit 0
     $r8Apply = Run-Update @("app-apply", "-BaseDir", $coldAppDir, "-UpdatesDir", $coldUpdDir, "-PackageZip", $coldZip, "-ExpectedSha256", $zipSha, "-FromVersion", "0.1.0", "-ToVersion", "0.2.0", "-NoRestart")
     Assert-True ($r8Apply.Code -eq 0) "app-apply 校验通过并替换完成（输出：$($r8Apply.Output)）"
     Assert-True ((Get-Content (Join-Path $coldAppDir "isaac-atlas-desktop.exe") -Raw) -eq "NEW_EXE_V020") "app-apply 后程序已替换为新版 V020"
+    Assert-True (Test-Path (Join-Path $coldAppDir "icons\1.png")) "app-apply 自动代入包内道具图标 icons/1.png"
+    Assert-True (Test-Path (Join-Path $coldAppDir "icons\chars\0.png")) "app-apply 自动代入包内角色图标 icons/chars/0.png"
+    Assert-True (Test-Path (Join-Path $coldAppDir "icons\trinkets\1.png")) "app-apply 自动代入包内饰品图标 icons/trinkets/1.png"
     $rbDirs = @(Get-ChildItem -LiteralPath $coldUpdDir -Directory | Where-Object { $_.Name -like "rollback_*" })
     Assert-True ($rbDirs.Count -ge 1) "app-apply 已自动创建旧版冷回滚快照目录"
     Assert-True (Test-Path (Join-Path $coldUpdDir "last_cold_update.json")) "app-apply 已写入 last_cold_update.json 状态"

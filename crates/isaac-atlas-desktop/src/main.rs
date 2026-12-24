@@ -2,7 +2,9 @@
 
 mod app_state;
 mod game_lore;
+mod gamepad;
 mod motion;
+mod overlay;
 mod platform;
 mod recap_card;
 mod style;

@@ -5,7 +5,8 @@
 param(
     [string]$OutDir = "dist",
     [switch]$IncludeDesktop = $false,
-    [switch]$Offline = $false
+    [switch]$Offline = $false,
+    [string]$BundleIconsDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,7 +55,41 @@ try {
         Copy-Item "crates\isaac-atlas-desktop\target\release\isaac-atlas-desktop.exe" (Join-Path $Stage "isaac-atlas-desktop.exe")
     }
 
-    # 安全检查：确保分享包内不包含任何玩家数据、同步缓存或图标缓存
+    # 3. 附带全量内置图标包（717 道具 + 34 角色 + 12 首领 + 188 饰品，仅随便携包发布，不提交 Git 源码树）
+    $ResolvedIconsSrc = $BundleIconsDir
+    if ([string]::IsNullOrWhiteSpace($ResolvedIconsSrc)) {
+        $cand1 = Join-Path $Root "assets\bundled_icons"
+        $cand2 = Join-Path $env:LOCALAPPDATA "IsaacAtlas\icons"
+        if (Test-Path -LiteralPath (Join-Path $cand1 "1.png")) {
+            $ResolvedIconsSrc = $cand1
+        } elseif (Test-Path -LiteralPath (Join-Path $cand2 "1.png")) {
+            $ResolvedIconsSrc = $cand2
+        }
+    }
+    $BundledIconCount = 0
+    if (-not [string]::IsNullOrWhiteSpace($ResolvedIconsSrc) -and (Test-Path -LiteralPath $ResolvedIconsSrc -PathType Container)) {
+        Write-Host "3. 附带全量内置图标包（免在线更新）：$ResolvedIconsSrc ..."
+        $StageIcons = Join-Path $Stage "icons"
+        New-Item -ItemType Directory -Force -Path $StageIcons | Out-Null
+        $iconFiles = @(Get-ChildItem -LiteralPath $ResolvedIconsSrc -Recurse -File | Where-Object {
+            $_.Extension -ieq ".png" -or $_.Extension -ieq ".webp"
+        })
+        foreach ($ic in $iconFiles) {
+            $rel = $ic.FullName.Substring($ResolvedIconsSrc.Length).TrimStart('\', '/')
+            $dst = Join-Path $StageIcons $rel
+            $dstParent = Split-Path -Parent $dst
+            if ($dstParent -and -not (Test-Path -LiteralPath $dstParent)) {
+                New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+            }
+            Copy-Item -LiteralPath $ic.FullName -Destination $dst -Force
+            $BundledIconCount++
+        }
+        Write-Host "   已内置图标文件：$BundledIconCount 张"
+    } else {
+        Write-Warning "未找到内置图标源目录，将仅打包程序本体（可通过 -BundleIconsDir 指定）。"
+    }
+
+    # 安全检查：确保分享包内不包含任何玩家个人存档、偏好或同步缓存
     $Forbidden = @()
     $AllEntries = @(Get-ChildItem -Path $Stage -Recurse -Force -ErrorAction SilentlyContinue)
     foreach ($entry in $AllEntries) {
@@ -64,8 +99,7 @@ try {
             $name -like "*icon_cache*" -or
             $name -like "synced_catalog.json" -or
             $name -like "*.tmp" -or
-            $name -like "*.bak" -or
-            ($entry.PSIsContainer -and $name -ieq "icons")) {
+            $name -like "*.bak") {
             $Forbidden += $entry
         }
     }
@@ -135,10 +169,10 @@ try {
         app_version         = $appVer
         published_at        = (Get-Date).ToString("yyyy-MM-dd")
         release_notes       = @(
-            "新增非道具掉落物（饰品/胶囊/塔罗牌/符文魂石/特殊箱子）全量解锁分析",
-            "新增目标反查与解锁依赖向导，支持多目标置顶及悬浮窗置顶缺口模式",
-            "新增本地脱敏战绩卡 PNG 导出、道具效果语义标签检索与未收集池组合建议",
-            "全软件译名对齐灰机 Wiki《Project:译名表》，内置 GitHub Releases 免填链接自动冷更新"
+            "全量 951 张图标（717 道具 + 34 角色 + 12 首领 + 188 饰品）直接内置在便携包中，无需在线更新；旧版冷更新升级后自动代入全部图标",
+            "新增基于 log.txt 纯只读监听的局内实时雷达（角色缺失红标 / 车轮战与死寂倒计时 / 本局首亮图鉴道具）",
+            "新增无侵入式游戏内覆盖层（自动贴附无边框全屏游戏右上角，平时鼠标穿透，呼出交互时游戏自动暂停）",
+            "原生支持有线 DualSense (PS5 / DS5 USB HID) 与 XInput 手柄操控：先长按 R1 再按 L1（或 Alt+I）呼出/收起覆层并无缝归还焦点"
         )
         portable_zip_url    = $ghZipUrl
         portable_zip_sha256 = $zipSha

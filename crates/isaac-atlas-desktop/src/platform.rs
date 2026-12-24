@@ -20,16 +20,20 @@ pub fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 本机持久化图标缓存目录（默认位于 `%LOCALAPPDATA%\IsaacAtlas\icons`，避免每次重建/升级便携包重复提图；
-/// 若用户手动在 exe 旁放置了含图标的 `icons/` 目录则优先复用）。
+/// 本机持久化图标缓存目录（用于向后兼容旧版用户缓存 `%LOCALAPPDATA%\IsaacAtlas\icons`）。
+pub fn local_cache_icons_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .map(|d| d.join("IsaacAtlas").join("icons"))
+        .unwrap_or_else(|| exe_dir().join("icons"))
+}
+
+/// 主图标目录：优先返回随便携包内置的 `exe 旁 icons/`，缺失时兼容回退至本机 `%LOCALAPPDATA%\IsaacAtlas\icons`。
 pub fn icons_dir() -> PathBuf {
     let portable = exe_dir().join("icons");
     if portable.join("1.png").is_file() || portable.join("1.webp").is_file() {
         return portable;
     }
-    dirs::data_local_dir()
-        .map(|d| d.join("IsaacAtlas").join("icons"))
-        .unwrap_or(portable)
+    local_cache_icons_dir()
 }
 
 /// 在指定目录中查找 `<item_id>.png` 或 `<item_id>.webp`（优先 PNG）。
@@ -45,18 +49,18 @@ fn resolve_item_icon_in_dir(dir: &Path, item_id: u32) -> Option<PathBuf> {
     None
 }
 
-/// 查找 `icons/<item_id>.png`，不存在则回退查找 `icons/<item_id>.webp`（否则 UI 展示名称+编号占位）。
+/// 逐文件双层查找道具图标：优先包内 `exe/icons/<id>.png`，缺失时回退 `%LOCALAPPDATA%\IsaacAtlas\icons/<id>.png`。
 pub fn resolve_item_icon_png(item_id: u32) -> Option<PathBuf> {
-    let dir = icons_dir();
-    resolve_item_icon_in_dir(&dir, item_id)
+    let portable = exe_dir().join("icons");
+    resolve_item_icon_in_dir(&portable, item_id)
+        .or_else(|| resolve_item_icon_in_dir(&local_cache_icons_dir(), item_id))
 }
 
-/// 统计 exe 旁 `icons/` 目录下实际存在的 `<数字>.png` 或 `<数字>.webp` 数量。
+/// 统计当前可用（包内内置 + 本机缓存）道具图标数。
 pub fn count_existing_icon_pngs(item_ids: &[u32]) -> usize {
-    let dir = icons_dir();
     item_ids
         .iter()
-        .filter(|id| resolve_item_icon_in_dir(&dir, **id).is_some())
+        .filter(|id| resolve_item_icon_png(**id).is_some())
         .count()
 }
 
@@ -92,22 +96,25 @@ pub fn mark_icon_key(mark: MarkKind) -> &'static str {
     }
 }
 
-/// 查找 `icons/chars/<char_id>.png` 或 `.webp`。
+/// 逐文件双层查找角色图标：`exe/icons/chars/<id>.png` -> 本机缓存。
 pub fn char_icon_path(char_id: u32) -> Option<PathBuf> {
-    let dir = icons_dir().join("chars");
-    resolve_named_icon_in_dir(&dir, &char_id.to_string())
+    let key = char_id.to_string();
+    resolve_named_icon_in_dir(&exe_dir().join("icons").join("chars"), &key)
+        .or_else(|| resolve_named_icon_in_dir(&local_cache_icons_dir().join("chars"), &key))
 }
 
-/// 查找 `icons/bosses/<mark_key>.png` 或 `.webp`。
+/// 逐文件双层查找首领图标：`exe/icons/bosses/<mark>.png` -> 本机缓存。
 pub fn boss_icon_path(mark: MarkKind) -> Option<PathBuf> {
-    let dir = icons_dir().join("bosses");
-    resolve_named_icon_in_dir(&dir, mark_icon_key(mark))
+    let key = mark_icon_key(mark);
+    resolve_named_icon_in_dir(&exe_dir().join("icons").join("bosses"), key)
+        .or_else(|| resolve_named_icon_in_dir(&local_cache_icons_dir().join("bosses"), key))
 }
 
-/// 查找 `icons/trinkets/<trinket_id>.png` 或 `.webp`。
+/// 逐文件双层查找饰品图标：`exe/icons/trinkets/<id>.png` -> 本机缓存。
 pub fn trinket_icon_path(trinket_id: u32) -> Option<PathBuf> {
-    let dir = icons_dir().join("trinkets");
-    resolve_named_icon_in_dir(&dir, &trinket_id.to_string())
+    let key = trinket_id.to_string();
+    resolve_named_icon_in_dir(&exe_dir().join("icons").join("trinkets"), &key)
+        .or_else(|| resolve_named_icon_in_dir(&local_cache_icons_dir().join("trinkets"), &key))
 }
 
 /// 查找 exe 旁 `update.ps1` 脚本路径。

@@ -8,6 +8,7 @@ pub mod error;
 pub mod farming;
 pub mod goal_wizard;
 pub mod local_assets;
+pub mod log_radar;
 pub mod model;
 pub mod preferences;
 pub mod save_diff;
@@ -44,6 +45,10 @@ pub use farming::{
 pub use goal_wizard::{
     resolve_goal_chain, search_goals, DependencyStep, DependencyStepKind, GoalDependencyPlan,
     GoalRef, GoalSearchHit,
+};
+pub use log_radar::{
+    default_isaac_log_path, floor_name_zh, map_player_subtype_to_character_id,
+    parse_isaac_log_text, room_type_name_zh, LiveRadarTracker, LiveRunState,
 };
 pub use model::{
     Catalog, GameVersion, ItemState, MarkKind, RouteStrategy, SaveSource, UnlockableCategory,

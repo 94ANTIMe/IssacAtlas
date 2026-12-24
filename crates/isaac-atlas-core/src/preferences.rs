@@ -34,6 +34,12 @@ pub struct AppPreferences {
     pub pinned_goals: Vec<GoalRef>,
     #[serde(default = "default_true")]
     pub recap_export_privacy_mask: bool,
+    #[serde(default = "default_true")]
+    pub overlay_auto_attach: bool,
+    #[serde(default = "default_true")]
+    pub overlay_click_through: bool,
+    #[serde(default = "default_true")]
+    pub gamepad_enabled: bool,
 }
 
 impl Default for AppPreferences {
@@ -52,6 +58,9 @@ impl Default for AppPreferences {
             auto_hot_reload_catalog: true,
             pinned_goals: Vec::new(),
             recap_export_privacy_mask: true,
+            overlay_auto_attach: true,
+            overlay_click_through: true,
+            gamepad_enabled: true,
         }
     }
 }

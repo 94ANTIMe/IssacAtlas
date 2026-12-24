@@ -12,15 +12,19 @@ use isaac_atlas_core::{
 
 use crate::app_state::{
     AchViewMode, AchievementFilter, ActiveTab, AtlasDesktopState, CharacterFilter, CollectedFilter,
-    DisplayItem, ItemsViewMode, PlannerViewMode, QualityFilter,
+    CompanionViewMode, DisplayItem, ItemsViewMode, PlannerViewMode, QualityFilter,
 };
 use crate::game_lore::{boss_intro_zh, character_intro_zh};
+use crate::gamepad::{GamepadAction, GamepadService};
 use crate::motion;
+use crate::overlay::{
+    configure_overlay_window, dock_overlay_window, find_isaac_window, restore_focus_to_isaac,
+};
 use crate::platform::{
     is_isaac_process_running, launch_cold_update_apply, launch_cold_update_rollback, open_external,
     pick_dat_file_via_powershell, pick_file_with_filter_via_powershell, run_app_check_script,
     run_update_script, save_dat_file_via_powershell, save_png_file_via_powershell,
-    update_script_path, COMPANION_WINDOW_TITLE,
+    COMPANION_WINDOW_TITLE,
 };
 use crate::recap_card::{build_recap_card_payload, render_recap_card_png};
 use crate::style::{AppTheme, Palette};
@@ -31,6 +35,7 @@ pub struct AtlasApp {
     pub(crate) state: AtlasDesktopState,
     app_icon: std::sync::Arc<Image>,
     theme_art: ThemeArtworkBundle,
+    gamepad: GamepadService,
     search_input: Entity<InputState>,
     ach_search_input: Entity<InputState>,
     pub(crate) editor_search_input: Entity<InputState>,
@@ -49,6 +54,7 @@ impl AtlasApp {
             include_bytes!("../assets/app_icon.png").to_vec(),
         ));
         let theme_art = ThemeArtworkBundle::load();
+        let gamepad = GamepadService::start();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("搜索道具名 / 效果关键词（如：能复活的道具、加射速的被动、解锁后能进隐藏房）...")
@@ -129,10 +135,11 @@ impl AtlasApp {
                 }
             },
         );
-        let mut app = Self {
+        let app = Self {
             state,
             app_icon,
             theme_art,
+            gamepad: gamepad.clone(),
             search_input,
             ach_search_input,
             editor_search_input,
@@ -142,27 +149,81 @@ impl AtlasApp {
             sidebar_scroll: ScrollHandle::new(),
             _subscriptions: vec![sub_items, sub_ach, sub_editor, sub_unlockable, sub_goal],
         };
-        if (app.state.icon_count_present < app.state.catalog.items.len()
-            || app.state.char_icon_paths.len() < 34
-            || app.state.boss_icon_paths.len() < 12)
-            && update_script_path().is_file()
-        {
-            app.trigger_update_script("icons", cx);
-        }
+        // 全量图标已随便携包内置，启动时零等待、无需自动运行联网/解包补图脚本。
 
-        // 启动轻量后台监控：每 2 秒轮询当前存档文件 mtime/体积（无变动零 IO），每 6 秒检测 isaac-ng.exe 是否运行
+        // 1. 有线 DS5 / XInput 手柄与 Alt+I 全局热键轮询协程（~50Hz，极低开销）
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+                let kind = gamepad.connected_kind();
+                let r1_ready = gamepad.is_r1_holding();
+                let actions = gamepad.drain_actions();
+
+                let ok = this
+                    .update(cx, |view, cx| {
+                        let mut need_notify = false;
+                        if view.state.gamepad_kind != kind {
+                            view.state.gamepad_kind = kind;
+                            need_notify = true;
+                        }
+                        if view.state.gamepad_r1_ready != r1_ready {
+                            view.state.gamepad_r1_ready = r1_ready;
+                            need_notify = true;
+                        }
+                        if view.state.prefs.gamepad_enabled {
+                            for act in actions {
+                                view.handle_gamepad_action(act, cx);
+                                need_notify = true;
+                            }
+                        }
+                        if need_notify {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // 2. 轻量后台监控：每秒轮询 log.txt 实时雷达与存档变化，每 2 秒追踪 isaac-ng.exe 窗口并自动贴附游戏内雷达覆层
         cx.spawn(async move |this, cx| {
             let mut tick: u64 = 0;
             loop {
-                if tick % 3 == 0 {
-                    let running = cx
+                if tick % 2 == 0 {
+                    let (running, win_info) = cx
                         .background_executor()
-                        .spawn(async move { is_isaac_process_running() })
+                        .spawn(async move {
+                            let win = find_isaac_window();
+                            let run = win.is_some() || is_isaac_process_running();
+                            (run, win)
+                        })
                         .await;
                     let ok = this
                         .update(cx, |view, cx| {
+                            let mut changed = false;
                             if view.state.isaac_running != running {
                                 view.state.isaac_running = running;
+                                changed = true;
+                            }
+                            if view.state.last_game_window != win_info {
+                                view.state.last_game_window = win_info;
+                                changed = true;
+                            }
+                            // 检测到《以撒的结合》运行且开启自动贴附时，自动弹出穿透态游戏内实时雷达覆层
+                            if running
+                                && win_info.is_some()
+                                && view.state.prefs.overlay_auto_attach
+                                && !view.state.overlay_open
+                            {
+                                view.open_companion_window_mode(false, cx);
+                                changed = true;
+                            }
+                            if changed {
                                 cx.notify();
                             }
                         })
@@ -171,13 +232,18 @@ impl AtlasApp {
                         break;
                     }
                 }
-                cx.background_executor().timer(Duration::from_secs(2)).await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 tick = tick.wrapping_add(1);
                 let ok = this
                     .update(cx, |view, cx| {
-                        let mut changed = view.state.poll_watched_save_change();
-                        if view.state.poll_hot_catalog_change() {
-                            changed = true;
+                        let mut changed = view.state.poll_live_radar();
+                        if tick % 2 == 0 {
+                            if view.state.poll_watched_save_change() {
+                                changed = true;
+                            }
+                            if view.state.poll_hot_catalog_change() {
+                                changed = true;
+                            }
                         }
                         if changed {
                             cx.notify();
@@ -298,9 +364,51 @@ impl AtlasApp {
     }
 
     pub(crate) fn open_companion_window(&mut self, cx: &mut Context<Self>) {
+        self.open_companion_window_mode(true, cx);
+    }
+
+    /// 打开或切换游戏内实时雷达与手柄覆层窗口（`interactive=false` 时直接以穿透 HUD 贴附游戏右上角）。
+    pub(crate) fn open_companion_window_mode(&mut self, interactive: bool, cx: &mut Context<Self>) {
+        self.state.overlay_interactive = interactive;
+        if self.state.overlay_open {
+            let click_through = !interactive && self.state.prefs.overlay_click_through;
+            configure_overlay_window(
+                COMPANION_WINDOW_TITLE,
+                click_through,
+                if interactive { 98 } else { 88 },
+                self.state.companion_topmost,
+            );
+            if let Some(g) = self.state.last_game_window {
+                let ov_w = if interactive { 460 } else { 370 };
+                let ov_h = if interactive { 430 } else { 290 };
+                dock_overlay_window(
+                    COMPANION_WINDOW_TITLE,
+                    (g.x + g.width - ov_w - 16).max(g.x + 8),
+                    g.y + 16,
+                    ov_w,
+                    ov_h,
+                    interactive,
+                );
+            }
+            if !interactive {
+                restore_focus_to_isaac(self.state.last_game_window.map(|g| g.hwnd));
+            }
+            cx.notify();
+            return;
+        }
+
+        self.state.overlay_open = true;
         let parent_weak = cx.entity().downgrade();
-        let initial = size(px(450.), px(295.));
-        let bounds = if let Some(display) = cx.primary_display() {
+        let initial = if interactive {
+            size(px(460.), px(430.))
+        } else {
+            size(px(370.), px(290.))
+        };
+        let bounds = if let Some(g) = self.state.last_game_window {
+            let ox = (g.x + g.width - f32::from(initial.width) as i32 - 16).max(g.x + 8);
+            let oy = g.y + 16;
+            Bounds::new(point(px(ox as f32), px(oy as f32)), initial)
+        } else if let Some(display) = cx.primary_display() {
             let screen = display.bounds().size;
             let origin = point(
                 (screen.width - initial.width - px(28.)).max(px(24.)),
@@ -316,15 +424,183 @@ impl AtlasApp {
                 ..Default::default()
             }),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(360.), px(220.))),
+            window_min_size: Some(size(px(350.), px(240.))),
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             let view = cx.new(|cx| CompanionWindowView::new(parent_weak.clone(), cx));
-            window.activate_window();
+            if interactive {
+                window.activate_window();
+            }
             view
         })
         .detach_and_log_err(cx);
+    }
+
+    /// 处理有线 DS5 / XInput 手柄与 Alt+I 全局呼出指令。
+    fn handle_gamepad_action(&mut self, action: GamepadAction, cx: &mut Context<Self>) {
+        match action {
+            GamepadAction::ToggleOverlay => {
+                if !self.state.overlay_open {
+                    self.open_companion_window_mode(true, cx);
+                } else {
+                    let next = !self.state.overlay_interactive;
+                    self.open_companion_window_mode(next, cx);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        // 游戏内交互覆层激活时，所有方向键/L1/R1/✕/○ 定向操控覆层
+        if self.state.overlay_open && self.state.overlay_interactive {
+            match action {
+                GamepadAction::PrevTab => {
+                    self.state.companion_mode = match self.state.companion_mode {
+                        CompanionViewMode::LiveRadar => CompanionViewMode::Routes,
+                        CompanionViewMode::PinnedGaps => CompanionViewMode::LiveRadar,
+                        CompanionViewMode::Routes => CompanionViewMode::PinnedGaps,
+                    };
+                }
+                GamepadAction::NextTab => {
+                    self.state.companion_mode = match self.state.companion_mode {
+                        CompanionViewMode::LiveRadar => CompanionViewMode::PinnedGaps,
+                        CompanionViewMode::PinnedGaps => CompanionViewMode::Routes,
+                        CompanionViewMode::Routes => CompanionViewMode::LiveRadar,
+                    };
+                }
+                GamepadAction::Left | GamepadAction::Up => match self.state.companion_mode {
+                    CompanionViewMode::PinnedGaps => {
+                        self.state.companion_pinned_index =
+                            self.state.companion_pinned_index.saturating_sub(1);
+                    }
+                    CompanionViewMode::Routes => {
+                        self.state.companion_rec_index =
+                            self.state.companion_rec_index.saturating_sub(1);
+                    }
+                    CompanionViewMode::LiveRadar => {
+                        self.state.overlay_focus_idx =
+                            self.state.overlay_focus_idx.saturating_sub(1);
+                    }
+                },
+                GamepadAction::Right | GamepadAction::Down => match self.state.companion_mode {
+                    CompanionViewMode::PinnedGaps => {
+                        self.state.companion_pinned_index =
+                            self.state.companion_pinned_index.wrapping_add(1);
+                    }
+                    CompanionViewMode::Routes => {
+                        self.state.companion_rec_index =
+                            self.state.companion_rec_index.wrapping_add(1);
+                    }
+                    CompanionViewMode::LiveRadar => {
+                        self.state.overlay_focus_idx =
+                            self.state.overlay_focus_idx.wrapping_add(1);
+                    }
+                },
+                GamepadAction::ActionX => {
+                    if self.state.companion_mode == CompanionViewMode::PinnedGaps {
+                        let len = self.state.prefs.pinned_goals.len();
+                        if len > 0 {
+                            let idx = self.state.companion_pinned_index % len;
+                            if let Some(g) = self.state.prefs.pinned_goals.get(idx).cloned() {
+                                self.state.unpin_goal(&g);
+                            }
+                        }
+                    } else {
+                        self.state.companion_mode = CompanionViewMode::PinnedGaps;
+                    }
+                }
+                GamepadAction::ActionY => {
+                    let next_theme = match self.state.theme {
+                        AppTheme::Parchment => AppTheme::AngelRoom,
+                        AppTheme::AngelRoom => AppTheme::DevilRoom,
+                        AppTheme::DevilRoom => AppTheme::Parchment,
+                    };
+                    self.state.set_theme(next_theme);
+                }
+                GamepadAction::Back => {
+                    // 按 ○ / B 退出覆层交互态并把焦点无缝归还给《以撒的结合》
+                    self.open_companion_window_mode(false, cx);
+                }
+                GamepadAction::Confirm | GamepadAction::ScrollUp | GamepadAction::ScrollDown => {
+                    if self.state.companion_mode == CompanionViewMode::Routes {
+                        let idx = RouteStrategy::ALL
+                            .iter()
+                            .position(|s| *s == self.state.prefs.preferred_strategy)
+                            .unwrap_or(0);
+                        let next_st = RouteStrategy::ALL[(idx + 1) % RouteStrategy::ALL.len()];
+                        self.state.set_strategy(next_st);
+                        self.state.companion_rec_index = 0;
+                    }
+                }
+                GamepadAction::ToggleOverlay => {}
+            }
+            return;
+        }
+
+        // 当游戏未在前台抢占时，主窗口也支持 DS5 / XInput 手柄导航
+        if self
+            .state
+            .last_game_window
+            .is_some_and(|g| g.is_foreground)
+        {
+            return;
+        }
+
+        match action {
+            GamepadAction::PrevTab => {
+                let idx = ActiveTab::ALL
+                    .iter()
+                    .position(|t| *t == self.state.active_tab)
+                    .unwrap_or(0);
+                let prev = (idx + ActiveTab::ALL.len() - 1) % ActiveTab::ALL.len();
+                self.state.active_tab = ActiveTab::ALL[prev];
+                self.state.bump_motion();
+            }
+            GamepadAction::NextTab => {
+                let idx = ActiveTab::ALL
+                    .iter()
+                    .position(|t| *t == self.state.active_tab)
+                    .unwrap_or(0);
+                let next = (idx + 1) % ActiveTab::ALL.len();
+                self.state.active_tab = ActiveTab::ALL[next];
+                self.state.bump_motion();
+            }
+            GamepadAction::Left => match self.state.active_tab {
+                ActiveTab::Items => {
+                    self.state.page_index = self.state.page_index.saturating_sub(1);
+                }
+                ActiveTab::Achievements => {
+                    self.state.ach_page_index = self.state.ach_page_index.saturating_sub(1);
+                }
+                _ => {}
+            },
+            GamepadAction::Right => match self.state.active_tab {
+                ActiveTab::Items => {
+                    self.state.page_index = self.state.page_index.saturating_add(1);
+                }
+                ActiveTab::Achievements => {
+                    self.state.ach_page_index = self.state.ach_page_index.saturating_add(1);
+                }
+                _ => {}
+            },
+            GamepadAction::Back => {
+                if self.state.selected_item_id.is_some() {
+                    self.state.selected_item_id = None;
+                } else if self.state.show_timeline_modal {
+                    self.state.show_timeline_modal = false;
+                }
+            }
+            GamepadAction::ActionY => {
+                let next_theme = match self.state.theme {
+                    AppTheme::Parchment => AppTheme::AngelRoom,
+                    AppTheme::AngelRoom => AppTheme::DevilRoom,
+                    AppTheme::DevilRoom => AppTheme::Parchment,
+                };
+                self.state.set_theme(next_theme);
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn trigger_update_script(&mut self, action: &'static str, cx: &mut Context<Self>) {
@@ -1208,9 +1484,16 @@ impl AtlasApp {
                     .when(running == Some("icons"), |el| {
                         el.child(pill("正在自动补图...", p.info, p.info_soft))
                     })
+                    .when_some(self.state.gamepad_kind, |el, gk| {
+                        el.child(pill(gk.label_zh(), p.success, p.success_soft))
+                    })
                     .child(self.topbar_action_btn(
                         "top-companion",
-                        "迷你伴侣",
+                        if self.state.overlay_open {
+                            "实时雷达（运行中）"
+                        } else {
+                            "游戏内实时雷达"
+                        },
                         false,
                         false,
                         p,
@@ -5432,11 +5715,208 @@ impl AtlasApp {
 
     fn render_settings(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let current_theme = self.state.theme;
+        let auto_attach = self.state.prefs.overlay_auto_attach;
+        let click_through = self.state.prefs.overlay_click_through;
+        let pad_enabled = self.state.prefs.gamepad_enabled;
+        let exclusive_fs = self
+            .state
+            .exclusive_fullscreen_opt
+            .as_ref()
+            .map(|(_, ex)| *ex)
+            .unwrap_or(false);
 
         div()
             .flex()
             .flex_col()
             .gap(px(14.))
+            // 游戏内实时雷达覆层 & 有线 DS5 / XInput 手柄设置卡
+            .child(
+                div()
+                    .p(px(18.))
+                    .rounded(px(14.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow(p.card_shadows())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text)
+                                            .child("游戏内实时雷达覆层 & 有线 DS5 / 手柄操控"),
+                                    )
+                                    .child(pill(
+                                        self.state
+                                            .gamepad_kind
+                                            .map(|k| k.label_zh())
+                                            .unwrap_or("未检测到手柄"),
+                                        if self.state.gamepad_kind.is_some() {
+                                            p.success
+                                        } else {
+                                            p.text_muted
+                                        },
+                                        if self.state.gamepad_kind.is_some() {
+                                            p.success_soft
+                                        } else {
+                                            p.neutral_soft
+                                        },
+                                    )),
+                            )
+                            .child(self.topbar_action_btn(
+                                "set-open-radar",
+                                "立即打开实时雷达覆层",
+                                false,
+                                true,
+                                p,
+                                cx,
+                                |this, cx| this.open_companion_window(cx),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child("原生支持有线 DualSense (PS5 / DS5 USB HID) 与 XInput 手柄（零注入、不影响联机与成就）：在游戏内【先长按 R1 (≥0.2秒) 再按 L1】或按键盘【Alt + I】即可呼出/收起交互覆层，呼出时游戏自动暂停，按 ○ / B 焦点自动归还游戏。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("set-ov-auto-attach")
+                                    .cursor_pointer()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(999.))
+                                    .bg(if auto_attach { p.success_soft } else { p.card_alt })
+                                    .border_1()
+                                    .border_color(if auto_attach { p.success } else { p.border })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if auto_attach { p.success } else { p.text_secondary })
+                                    .on_click(cx.listener(|this, _, _w, cx| {
+                                        this.state.toggle_overlay_auto_attach();
+                                        cx.notify();
+                                    }))
+                                    .child(if auto_attach {
+                                        "✓ 检测到游戏时自动贴附实时雷达"
+                                    } else {
+                                        "○ 手动开启实时雷达"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("set-ov-click-through")
+                                    .cursor_pointer()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(999.))
+                                    .bg(if click_through { p.success_soft } else { p.card_alt })
+                                    .border_1()
+                                    .border_color(if click_through { p.success } else { p.border })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if click_through { p.success } else { p.text_secondary })
+                                    .on_click(cx.listener(|this, _, _w, cx| {
+                                        this.state.toggle_overlay_click_through();
+                                        cx.notify();
+                                    }))
+                                    .child(if click_through {
+                                        "✓ 雷达 HUD 态鼠标穿透（不挡走位）"
+                                    } else {
+                                        "○ 雷达态允许鼠标直接点击"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("set-ov-gamepad")
+                                    .cursor_pointer()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(999.))
+                                    .bg(if pad_enabled { p.success_soft } else { p.card_alt })
+                                    .border_1()
+                                    .border_color(if pad_enabled { p.success } else { p.border })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if pad_enabled { p.success } else { p.text_secondary })
+                                    .on_click(cx.listener(|this, _, _w, cx| {
+                                        this.state.toggle_gamepad_enabled();
+                                        cx.notify();
+                                    }))
+                                    .child(if pad_enabled {
+                                        "✓ 已启用有线 DS5 / XInput 手柄操控"
+                                    } else {
+                                        "○ 已暂停手柄操控"
+                                    }),
+                            ),
+                    )
+                    .child(if exclusive_fs {
+                        div()
+                            .p(px(10.))
+                            .rounded(px(10.))
+                            .bg(p.danger_soft)
+                            .border_1()
+                            .border_color(p.danger)
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.danger)
+                                    .child("检测到 options.ini 开启了独占全屏（UseExclusiveFullscreen=1），游戏内覆层可能无法叠加。"),
+                            )
+                            .child(
+                                div()
+                                    .id("set-fix-exclusive-fs")
+                                    .cursor_pointer()
+                                    .px(px(11.))
+                                    .py(px(5.))
+                                    .rounded(px(999.))
+                                    .bg(p.danger)
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.on_accent)
+                                    .on_click(cx.listener(|this, _, _w, cx| {
+                                        this.state.fix_exclusive_fullscreen();
+                                        cx.notify();
+                                    }))
+                                    .child("一键改为无边框全屏"),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_xs()
+                            .text_color(p.success)
+                            .child("✓ 游戏显示模式检测通过：无边框全屏（UseExclusiveFullscreen=0），游戏内覆层可直接叠加显示。")
+                            .into_any_element()
+                    }),
+            )
             // 房间主题插画展廊（三套真实游戏房间场景预览与一键切换）
             .child(
                 div()
