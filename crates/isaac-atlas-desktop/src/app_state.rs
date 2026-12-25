@@ -38,7 +38,7 @@ use crate::platform::{
 use crate::run_summary_card::{
     format_run_duration, render_run_summary_card_png, RunStatsSnapshot as CardStatsSnapshot,
     RunSummaryBossKill, RunSummaryCardInput, RunSummaryFloorVisit, RunSummaryItem,
-    RunSummaryOutcome, RunSummaryTrinket,
+    RunSummaryOutcome, RunSummarySecondaryPlayer, RunSummaryTrinket,
 };
 use crate::style::AppTheme;
 
@@ -1413,23 +1413,33 @@ impl AtlasDesktopState {
         );
         let out_path = export_dir.join(filename);
 
-        let hearts_label = {
+        let fmt_hearts = |st: &isaac_atlas_core::RunStatsSnapshot| -> String {
+            let fmt_half = |h: u8| {
+                if h % 2 == 0 {
+                    format!("{}", h / 2)
+                } else {
+                    format!("{}.5", h / 2)
+                }
+            };
             let mut parts = Vec::new();
-            if run.stats.max_red_hearts > 0 {
+            if st.max_red_hearts > 0 {
                 parts.push(format!(
                     "{}/{}红",
-                    run.stats.red_hearts as f32 / 2.0,
-                    run.stats.max_red_hearts as f32 / 2.0
+                    fmt_half(st.red_hearts),
+                    fmt_half(st.max_red_hearts)
                 ));
             }
-            if run.stats.soul_hearts > 0 {
-                parts.push(format!("{}魂", run.stats.soul_hearts as f32 / 2.0));
+            if st.soul_hearts > 0 {
+                parts.push(format!("{}魂", fmt_half(st.soul_hearts)));
             }
-            if run.stats.black_hearts > 0 {
-                parts.push(format!("{}黑", run.stats.black_hearts as f32 / 2.0));
+            if st.black_hearts > 0 {
+                parts.push(format!("{}黑", fmt_half(st.black_hearts)));
             }
-            if run.stats.bone_hearts > 0 {
-                parts.push(format!("{}骨", run.stats.bone_hearts));
+            if st.bone_hearts > 0 {
+                parts.push(format!("{}骨", st.bone_hearts));
+            }
+            if st.rotten_hearts > 0 {
+                parts.push(format!("{}腐", st.rotten_hearts));
             }
             if parts.is_empty() {
                 "—".to_string()
@@ -1437,6 +1447,7 @@ impl AtlasDesktopState {
                 parts.join(" + ")
             }
         };
+        let hearts_label = fmt_hearts(&run.stats);
 
         let outcome = match &run.outcome {
             RunOutcome::Victory { .. } => RunSummaryOutcome::Victory,
@@ -1451,10 +1462,36 @@ impl AtlasDesktopState {
             _ => run.floors.last().map(|f| f.floor_name_zh.clone()),
         };
 
+        let is_dual_character = run.character_id == 16 || !run.secondary_players.is_empty();
+        let secondary_players = run
+            .secondary_players
+            .iter()
+            .map(|sp| RunSummarySecondaryPlayer {
+                player_index: sp.player_index,
+                name_zh: sp.name_zh.clone(),
+                stats: CardStatsSnapshot {
+                    speed: sp.stats.speed,
+                    tears: sp.stats.tears,
+                    damage: sp.stats.damage,
+                    range: sp.stats.range,
+                    shot_speed: sp.stats.shot_speed,
+                    luck: sp.stats.luck,
+                    devil_chance: sp.stats.devil_chance,
+                    angel_chance: sp.stats.angel_chance,
+                    planetarium_chance: sp.stats.planetarium_chance,
+                    hearts_label: fmt_hearts(&sp.stats),
+                    coins: sp.stats.coins as u32,
+                    bombs: sp.stats.bombs as u32,
+                    keys: sp.stats.keys as u32,
+                },
+            })
+            .collect();
+
         let input = RunSummaryCardInput {
             outcome,
             character_name: run.character_name_zh.clone(),
             character_icon_path: self.char_icon_path_for(run.character_id as u32).cloned(),
+            is_dual_character,
             seed: run.seed.clone(),
             difficulty: run.difficulty_zh.clone(),
             duration_secs: run.duration_secs as u64,
@@ -1469,11 +1506,13 @@ impl AtlasDesktopState {
                 luck: run.stats.luck,
                 devil_chance: run.stats.devil_chance,
                 angel_chance: run.stats.angel_chance,
+                planetarium_chance: run.stats.planetarium_chance,
                 hearts_label,
                 coins: run.stats.coins as u32,
                 bombs: run.stats.bombs as u32,
                 keys: run.stats.keys as u32,
             },
+            secondary_players,
             items: run
                 .items
                 .iter()
@@ -1483,6 +1522,16 @@ impl AtlasDesktopState {
                     quality: it.quality,
                     icon_path: self.icon_path_for(it.id).cloned(),
                     first_time_collected: it.first_time_collected,
+                    owner_name_zh: it.owner_name_zh.clone(),
+                    owner_is_secondary: it.owner_index > 0,
+                    room_type: it.room_type,
+                    room_name_zh: if !it.room_name_zh.trim().is_empty() {
+                        it.room_name_zh.clone()
+                    } else if it.room_type > 1 {
+                        isaac_atlas_core::room_type_name_zh(u32::from(it.room_type)).to_string()
+                    } else {
+                        String::new()
+                    },
                 })
                 .collect(),
             trinkets: run
@@ -1490,12 +1539,11 @@ impl AtlasDesktopState {
                 .iter()
                 .map(|t| RunSummaryTrinket {
                     id: t.id,
-                    name_zh: if t.golden {
-                        format!("金·{}", t.name_zh)
-                    } else {
-                        t.name_zh.clone()
-                    },
+                    name_zh: t.name_zh.clone(),
                     icon_path: self.trinket_icon_path_for(t.id).cloned(),
+                    owner_name_zh: t.owner_name_zh.clone(),
+                    owner_is_secondary: t.owner_index > 0,
+                    golden: t.golden,
                 })
                 .collect(),
             pockets: run.pockets.clone(),
@@ -1503,6 +1551,8 @@ impl AtlasDesktopState {
                 .floors
                 .iter()
                 .map(|fl| RunSummaryFloorVisit {
+                    stage: fl.stage,
+                    stage_type: fl.stage_type,
                     floor_name_zh: fl.floor_name_zh.clone(),
                     entered_at_label: format_run_duration(fl.entered_secs as u64),
                     curse_zh: if fl.curse_zh.is_empty() {
@@ -1510,6 +1560,23 @@ impl AtlasDesktopState {
                     } else {
                         Some(fl.curse_zh.clone())
                     },
+                    visited_rooms: fl
+                        .visited_rooms
+                        .iter()
+                        .filter(|&&rt| rt > 1)
+                        .map(|&rt| {
+                            let label = match rt {
+                                29 => "究极隐藏房".to_string(),
+                                5 => "首领房".to_string(),
+                                _ => isaac_atlas_core::room_type_name_zh(u32::from(rt)).to_string(),
+                            };
+                            (rt, label)
+                        })
+                        .collect(),
+                    devil_spawned: fl.devil_spawned,
+                    devil_visited: fl.devil_visited,
+                    angel_spawned: fl.angel_spawned,
+                    angel_visited: fl.angel_visited,
                     bosses: fl
                         .bosses
                         .iter()
@@ -1518,6 +1585,7 @@ impl AtlasDesktopState {
                             timestamp_label: format_run_duration(b.killed_secs as u64),
                             icon_path: boss_mark_kind_from_entity(b.boss_id, b.variant)
                                 .and_then(|mk| self.boss_icon_path_for(mk).cloned()),
+                            is_major_mark: b.is_major_mark,
                         })
                         .collect(),
                 })
