@@ -1,14 +1,13 @@
 {
-    "app_version":  "0.5.0",
+    "app_version":  "0.6.0",
     "published_at":  "2026-12-25",
     "release_notes":  [
-                          "彻底根治进游戏狂闪黑框与局内卡顿：核心层全部 reg.exe 改为纯 Win32 注册表 API（零子进程）；原生 HUD Lua Mod v0.5.0 重构为极轻量透明长方形小卡片（1Hz 缓存、零渲染帧 GC、支持 F8 显隐与 Boss 房自动隐藏，绝不超屏）",
-                          "原版游戏真实素材深度换肤 + 毛躁典雅视觉升级：基于原版 emptyscreen/10_cathedral/09_sheol 地砖与天使/撒但雕像圣门构建全屏毛躁底板，新增「曜石暗夜 Vektor」典雅深色主题，去掉总览主页切换横幅，并在设置页支持一键切换「左侧边栏 ↔ 全局顶部悬浮胶囊栏（含当前存档下拉浮层与快捷切主题）」",
-                          "全站图标零死角预加载补齐：全量 1,050+ 图标（含新解包的 97 项胶囊/塔罗牌/符文魂石/特殊掉落物真实像素图标）常驻内存 Arc\u003cImage\u003e 零闪烁秒开，补齐刷池未解锁区、对局战史 Boss/角色筛选、角色标记、目标反查向导与成就/挑战全部图标",
-                          "全局架构丝滑跟手优化与统一 Mod 中心：所有 Mod 按钮唯一归拢至「数据与设置」并全面异步化 + 全局悬浮 Toast 明确反馈；移除 24-48 卡并发动画、全屏/每卡 Canvas 与每帧 717 道具深拷贝，点哪哪秒开"
+                          "双源自动择优更新：检查新版时并发测速 GitCode 国内源与 GitHub 官方源，自动从响应最快的源拉取清单与便携包（显示当前命中源与延迟）",
+                          "道具详情一键解锁：在「道具图鉴」与「下一局推荐」点开未解锁道具详情后，新增「一键解锁道具（自动备份）」按钮（游戏未运行时生效），解锁后立即自动备份、校验 CRC32 并实时刷新图鉴与推荐状态",
+                          "优化总览页切换流畅度并保持全站 1,062 张图标内存预加载与零闪烁体验"
                       ],
-    "portable_zip_url":  "https://github.com/94ANTIMe/IssacAtlas/releases/download/v0.5.0/IsaacAtlas-win64-portable.zip",
-    "portable_zip_sha256":  "d970b6937f9969649665cbd2bbbd6e382bcb66a8b5ba9b91f9751638b7307474",
+    "portable_zip_url":  "https://github.com/94ANTIMe/IssacAtlas/releases/download/v0.6.0/IsaacAtlas-win64-portable.zip",
+    "portable_zip_sha256":  "5d82ef22d6cbf680d834c4285e9b7cd8f8330e97dd052b01e2407454c35b55ef",
     "catalog_url":  "https://raw.githubusercontent.com/94ANTIMe/IssacAtlas/main/data/offline_catalog.json",
     "catalog_sha256":  ""
 }

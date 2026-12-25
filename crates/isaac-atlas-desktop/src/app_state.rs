@@ -2263,6 +2263,52 @@ impl AtlasDesktopState {
         }
     }
 
+    /// 一键解锁当前存档中的指定道具（自动备份 + 解锁对应成就 + CRC32 校验 + 实时重载并刷新全站视图）。
+    pub fn quick_unlock_item(&mut self, item_id: u32) -> Result<String, String> {
+        let Some(save_path) = self.active_save_path.clone() else {
+            return Err("请先加载一份本机存档后再一键解锁道具。".into());
+        };
+        if self.isaac_running {
+            return Err("检测到《以撒的结合》正在运行！请先关闭游戏再解锁，避免退出时覆盖存档。".into());
+        }
+        let item = self
+            .display_item_by_id(item_id)
+            .ok_or_else(|| format!("未在资料库中找到道具 C{item_id}。"))?;
+        let Some(aid) = item.achievement_id else {
+            return Err(format!("道具「{}」为初始可用或暂无对应解锁成就 ID。", item.name_zh));
+        };
+        if item.unlocked == Some(true) {
+            return Ok(format!("道具「{}」当前已是已解锁状态。", item.name_zh));
+        }
+
+        let orig_bytes = fs::read(&save_path).map_err(|e| format!("读取当前存档失败：{e}"))?;
+        let mut patch = SavePatch::default();
+        patch.achievements.insert(aid, true);
+        let layout = ChecklistLayout::default();
+        let (patched_bytes, summary) = apply_save_patch_bytes(&orig_bytes, &patch, &layout)
+            .map_err(|e| format!("生成解锁补丁失败：{e}"))?;
+
+        let note = format!("一键解锁道具「{}」(成就 #{aid}) 前的自动备份", item.name_zh);
+        let backup_opt = backup_and_write_save_atomic(&save_path, &patched_bytes, &backups_dir(), &note)
+            .map_err(|e| format!("写入存档失败（原档未受损）：{e}"))?;
+        self.backups = list_backups(&backups_dir());
+
+        let src = self.active_save_source.unwrap_or(SaveSource::LocalNoCloud);
+        let acc = self.prefs.last_account_id.clone();
+        let slot = self.prefs.last_slot;
+        self.load_save_file(&save_path, src, acc, slot);
+
+        let bk_hint = backup_opt
+            .map(|b| format!("（原档已备份：{}）", b.created_label))
+            .unwrap_or_default();
+        let msg = format!(
+            "已解锁「{}」（成就 #{aid}，CRC32 0x{:08X}）{bk_hint}",
+            item.name_zh, summary.new_checksum
+        );
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
     pub fn clone_current_save_to_slot(&mut self, slot: u8) {
         if self.isaac_running {
             self.editor_feedback = Some((

@@ -23,6 +23,13 @@ pub const DEFAULT_GITHUB_MANIFEST_FALLBACK_URL: &str =
 pub const DEFAULT_GITHUB_RELEASES_PAGE_URL: &str =
     "https://github.com/94ANTIMe/IssacAtlas/releases";
 
+/// 国内 GitCode 镜像源地址（用于双源并发测速自动择优下载）。
+pub const DEFAULT_GITCODE_REPO: &str = "ANTIMelody/IssacAtlas";
+pub const DEFAULT_GITCODE_MANIFEST_URL: &str =
+    "https://gitcode.com/ANTIMelody/IssacAtlas/raw/main/update_manifest.json";
+pub const DEFAULT_GITCODE_RELEASES_PAGE_URL: &str =
+    "https://gitcode.com/ANTIMelody/IssacAtlas/releases";
+
 /// 标准软件/资料更新清单（兼容自定义静态 `update_manifest.json` 与 GitHub Releases API）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateManifest {
@@ -41,6 +48,10 @@ pub struct UpdateManifest {
     pub catalog_sha256: Option<String>,
     #[serde(default)]
     pub min_compatible_version: Option<String>,
+    #[serde(default)]
+    pub mirror_name: Option<String>,
+    #[serde(default)]
+    pub mirror_latency_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +186,8 @@ pub fn parse_update_manifest_json(raw: &str) -> Result<UpdateManifest> {
             catalog_url: cat_url,
             catalog_sha256: cat_sha,
             min_compatible_version: None,
+            mirror_name: Some("GitHub 官方源".into()),
+            mirror_latency_ms: None,
         });
     }
 

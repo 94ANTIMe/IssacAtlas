@@ -1465,27 +1465,100 @@ function Write-ColdUpdateStatusJson {
 function Run-AppCheck {
     $defaultReleaseApi = "https://api.github.com/repos/94ANTIMe/IssacAtlas/releases/latest"
     $defaultRawManifest = "https://raw.githubusercontent.com/94ANTIMe/IssacAtlas/main/update_manifest.json"
-    $targetUrl = if ([string]::IsNullOrWhiteSpace($ManifestUrl)) { $defaultReleaseApi } else { $ManifestUrl.Trim() }
+    $defaultGitCodeManifest = "https://gitcode.com/ANTIMelody/IssacAtlas/raw/main/update_manifest.json"
 
-    if ($targetUrl -match '^https?://') {
-        try {
+    if (-not [string]::IsNullOrWhiteSpace($ManifestUrl)) {
+        $targetUrl = $ManifestUrl.Trim()
+        if ($targetUrl -match '^https?://') {
             $raw = Invoke-SafeWebText -Url $targetUrl
             Write-Output $raw
             return
-        } catch {
-            if ($targetUrl -eq $defaultReleaseApi) {
-                $rawFallback = Invoke-SafeWebText -Url $defaultRawManifest
-                Write-Output $rawFallback
+        } elseif (Test-Path -LiteralPath $targetUrl) {
+            $raw = [System.IO.File]::ReadAllText($targetUrl, [System.Text.Encoding]::UTF8)
+            Write-Output $raw
+            return
+        } else {
+            throw "无法访问更新清单地址：$targetUrl"
+        }
+    }
+
+    # 双源并发测速：同时竞速 GitCode 国内源 与 GitHub 官方源，选择响应最快且有效的一方
+    $candidates = @(
+        @{ name = "GitCode 国内源"; url = $defaultGitCodeManifest },
+        @{ name = "GitHub 官方源"; url = $defaultReleaseApi }
+    )
+
+    $jobs = @()
+    foreach ($c in $candidates) {
+        $j = Start-Job -ScriptBlock {
+            param($name, $url)
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                $req = [System.Net.HttpWebRequest]::Create($url)
+                $req.Timeout = 12000
+                $req.ReadWriteTimeout = 12000
+                $req.UserAgent = "IsaacAtlas-Updater"
+                $resp = $req.GetResponse()
+                try {
+                    $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                    $txt = $sr.ReadToEnd()
+                    $sr.Close()
+                } finally {
+                    $resp.Close()
+                }
+                $sw.Stop()
+                return @{ ok = $true; name = $name; url = $url; ms = [int]$sw.ElapsedMilliseconds; raw = $txt }
+            } catch {
+                $sw.Stop()
+                return @{ ok = $false; name = $name; url = $url; ms = [int]$sw.ElapsedMilliseconds; err = $_.Exception.Message }
+            }
+        } -ArgumentList $c.name, $c.url
+        $jobs += $j
+    }
+
+    $winner = $null
+    $deadline = (Get-Date).AddSeconds(15)
+    try {
+        while ((Get-Date) -lt $deadline) {
+            $doneJobs = @($jobs | Where-Object { $_.State -eq 'Completed' -or $_.State -eq 'Failed' })
+            foreach ($dj in $doneJobs) {
+                if ($dj.State -eq 'Completed') {
+                    $res = Receive-Job -Job $dj -ErrorAction SilentlyContinue
+                    if ($res -and $res.ok -and -not [string]::IsNullOrWhiteSpace($res.raw)) {
+                        $winner = $res
+                        break
+                    }
+                }
+            }
+            if ($winner) { break }
+            if ($doneJobs.Count -eq $jobs.Count) { break }
+            Start-Sleep -Milliseconds 120
+        }
+    } finally {
+        foreach ($j in $jobs) {
+            Stop-Job -Job $j -ErrorAction SilentlyContinue | Out-Null
+            Remove-Job -Job $j -Force -ErrorAction SilentlyContinue | Out-Null
+        }
+    }
+
+    if ($winner) {
+        try {
+            $obj = $winner.raw | ConvertFrom-Json
+            if ($null -ne $obj -and $obj.PSObject.Properties['app_version']) {
+                $obj | Add-Member -NotePropertyName "mirror_name" -NotePropertyValue $winner.name -Force
+                $obj | Add-Member -NotePropertyName "mirror_latency_ms" -NotePropertyValue $winner.ms -Force
+                Write-Output ($obj | ConvertTo-Json -Depth 6)
                 return
             }
-            throw
-        }
-    } elseif (Test-Path -LiteralPath $targetUrl) {
-        $raw = [System.IO.File]::ReadAllText($targetUrl, [System.Text.Encoding]::UTF8)
-        Write-Output $raw
-    } else {
-        throw "无法访问更新清单地址：$targetUrl"
+        } catch { }
+        Write-Output $winner.raw
+        return
     }
+
+    # 双源均未即时返回时，最后回退到 GitHub raw 清单
+    $rawFallback = Invoke-SafeWebText -Url $defaultRawManifest
+    Write-Output $rawFallback
 }
 
 function Run-AppApply {

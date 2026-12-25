@@ -4648,7 +4648,73 @@ impl AtlasApp {
                                     })
                                     .when_some(item.achievement_id, |el, aid| {
                                         el.child(pill(&format!("成就 #{aid}"), p.info, p.info_soft))
-                                    }),
+                                    })
+                                    .when(
+                                        self.state.active_save_path.is_some()
+                                            && item.achievement_id.is_some()
+                                            && item.unlocked == Some(false),
+                                        |el| {
+                                            let unlock_id = item.id;
+                                            let is_running = self.state.isaac_running;
+                                            el.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "detail-quick-unlock-{unlock_id}"
+                                                    )))
+                                                    .cursor(if is_running {
+                                                        CursorStyle::Arrow
+                                                    } else {
+                                                        CursorStyle::PointingHand
+                                                    })
+                                                    .px(px(12.))
+                                                    .py(px(4.))
+                                                    .rounded(px(999.))
+                                                    .bg(if is_running {
+                                                        p.neutral_soft
+                                                    } else {
+                                                        p.accent
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_running {
+                                                        p.border
+                                                    } else {
+                                                        p.accent
+                                                    })
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(if is_running {
+                                                        p.text_muted
+                                                    } else {
+                                                        p.on_accent
+                                                    })
+                                                    .when(!is_running, |b| {
+                                                        b.hover(|s| s.bg(p.accent_hover))
+                                                            .active(|s| s.bg(p.accent_hover))
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _w, cx| {
+                                                            match this
+                                                                .state
+                                                                .quick_unlock_item(unlock_id)
+                                                            {
+                                                                Ok(msg) => {
+                                                                    this.show_toast(true, msg, cx);
+                                                                }
+                                                                Err(err) => {
+                                                                    this.show_toast(false, err, cx);
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(if is_running {
+                                                        "请先关闭游戏后解锁"
+                                                    } else {
+                                                        "⚡ 一键解锁道具（自动备份）"
+                                                    }),
+                                            )
+                                        },
+                                    ),
                             )
                             // 2. 物品介绍（五彩语义化词条着色，自适应明暗主题）
                             .child(
