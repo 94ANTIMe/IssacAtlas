@@ -12,8 +12,9 @@ use std::sync::Arc;
 use gpui_kit::component::input::Input;
 use gpui_kit::{prelude::*, *};
 use isaac_atlas_core::{
-    summarize_run_history, RunBossKill, RunFloorVisit, RunHistorySummary, RunItemEntry, RunOutcome,
-    RunRecord, RunStatsSnapshot, RunTrinketEntry, UnlockableCategory,
+    room_type_name_zh, summarize_run_history, RunBossKill, RunFloorVisit, RunHistorySummary,
+    RunItemEntry, RunOutcome, RunPlayerSnapshot, RunRecord, RunStatsSnapshot, RunTrinketEntry,
+    UnlockableCategory,
 };
 
 use crate::app_state::RunOutcomeFilter;
@@ -162,7 +163,7 @@ fn render_kpi_strip(app: &AtlasApp, summary: &RunHistorySummary, p: Palette) -> 
             if mod_installed {
                 "HUD Mod 自动收录战史".into()
             } else {
-                "可在 09 设置安装 HUD Mod".into()
+                "可在 08 设置安装 HUD Mod".into()
             },
             et.accent_primary,
         ),
@@ -1668,9 +1669,234 @@ fn render_section_a_header(
         )
 }
 
-/// Section B — 终局属性（严格 2 行 × 6 列均匀等宽网格，零空白）
+/// Section B — 终局属性（支持表雅各和以扫双角色独立面板 + 天使房/恶魔房经过情况汇总）
 fn render_section_b_stats_matrix(run: &RunRecord, p: Palette, narrow: bool) -> Div {
     let s = &run.stats;
+    let is_dual = run.character_id == 16 || !run.secondary_players.is_empty();
+    let primary_label = if run.character_id == 16 {
+        "P1 · 雅各"
+    } else if !run.secondary_players.is_empty() {
+        run.character_name_zh.as_str()
+    } else {
+        ""
+    };
+
+    let (devil_vis, devil_skip, angel_vis, angel_skip, has_room_logs) = summarize_deal_rooms(run);
+
+    let mut wrap = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        // 区块标题行（带精密编号标签 + 天使/恶魔房经过汇总 + 星象房概率胶囊）
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(motion::vektor_status_pill(
+                            "01 · STATS",
+                            p.accent,
+                            p.accent_soft,
+                            p.accent,
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child(if is_dual {
+                                    "终局属性（双角色）"
+                                } else {
+                                    "终局属性"
+                                }),
+                        )
+                        .when(!primary_label.is_empty(), |r| {
+                            r.child(motion::vektor_status_pill(
+                                primary_label,
+                                p.info,
+                                p.info_soft,
+                                p.info,
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .when_some(s.planetarium_chance, |row, pc| {
+                            row.child(motion::vektor_status_pill(
+                                format!("星象房 {:.1}%", pc.clamp(0.0, 100.0)),
+                                p.info,
+                                p.info_soft,
+                                p.info,
+                            ))
+                        })
+                        .child(motion::vektor_status_pill(
+                            format!("击杀首领 {}", run.total_bosses_killed),
+                            p.text_secondary,
+                            p.card_alt,
+                            p.border,
+                        )),
+                ),
+        )
+        // 天使房 / 恶魔房经过情况独立概览条
+        .child(render_deal_rooms_summary_strip(
+            devil_vis,
+            devil_skip,
+            angel_vis,
+            angel_skip,
+            has_room_logs,
+            p,
+        ))
+        // P1（主角色 / 雅各）完整属性网格
+        .child(render_stats_grid_rows(s, true, p, narrow));
+
+    // P2+（副角色 / 以扫等）独立属性面板
+    for sp in &run.secondary_players {
+        wrap = wrap.child(render_secondary_player_stats_block(sp, p, narrow));
+    }
+
+    // 兼容旧版 Mod (≤0.5.1) 录制的表雅各与以扫对局：清晰提示更新至 v0.6.0 即可双栏采集
+    if run.character_id == 16 && run.secondary_players.is_empty() {
+        wrap = wrap.child(
+            div()
+                .w_full()
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(10.))
+                .bg(p.info_soft)
+                .border_1()
+                .border_color(p.info)
+                .text_xs()
+                .text_color(p.info)
+                .child("提示：本局由旧版 HUD Mod（≤0.5.1）录制，当时仅采集了 P1 雅各面板。在「08 数据与设置」一键更新 HUD Mod 至 v0.6.0 后，新对局将自动独立记录雅各与以扫双角色数值、道具归属及恶魔/天使房经过情况。"),
+        );
+    }
+
+    wrap
+}
+
+fn summarize_deal_rooms(run: &RunRecord) -> (usize, usize, usize, usize, bool) {
+    let mut devil_vis = 0usize;
+    let mut devil_skip = 0usize;
+    let mut angel_vis = 0usize;
+    let mut angel_skip = 0usize;
+    let mut has_logs = false;
+    for f in &run.floors {
+        if !f.visited_rooms.is_empty()
+            || f.devil_spawned
+            || f.devil_visited
+            || f.angel_spawned
+            || f.angel_visited
+        {
+            has_logs = true;
+        }
+        if f.devil_visited {
+            devil_vis += 1;
+        } else if f.devil_spawned {
+            devil_skip += 1;
+        }
+        if f.angel_visited {
+            angel_vis += 1;
+        } else if f.angel_spawned {
+            angel_skip += 1;
+        }
+    }
+    (devil_vis, devil_skip, angel_vis, angel_skip, has_logs)
+}
+
+fn render_deal_rooms_summary_strip(
+    devil_vis: usize,
+    devil_skip: usize,
+    angel_vis: usize,
+    angel_skip: usize,
+    has_logs: bool,
+    p: Palette,
+) -> Div {
+    let (dfg, dbg, dbd) = room_badge_style(14, p);
+    let (afg, abg, abd) = room_badge_style(15, p);
+
+    div()
+        .w_full()
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(10.))
+        .bg(p.card_alt)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text_secondary)
+                .child("交易房经过"),
+        )
+        .when(!has_logs, |row| {
+            row.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child("旧局未采集房间经过（更新 HUD Mod 至 v0.6.0 后自动记录每层恶魔/天使房与特殊房间）"),
+            )
+        })
+        .when(has_logs, |row| {
+            row.child(motion::vektor_status_pill(
+                if devil_skip > 0 {
+                    format!("恶魔房 · 进 {devil_vis} 次 / 跳过 {devil_skip} 次")
+                } else {
+                    format!("恶魔房 · 进 {devil_vis} 次")
+                },
+                dfg,
+                dbg,
+                dbd,
+            ))
+            .child(motion::vektor_status_pill(
+                if angel_skip > 0 {
+                    format!("天使房 · 进 {angel_vis} 次 / 跳过 {angel_skip} 次")
+                } else {
+                    format!("天使房 · 进 {angel_vis} 次")
+                },
+                afg,
+                abg,
+                abd,
+            ))
+            .when(
+                devil_vis == 0 && devil_skip == 0 && angel_vis == 0 && angel_skip == 0,
+                |r| {
+                    r.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("本局全程未开启恶魔房或天使房"),
+                    )
+                },
+            )
+        })
+}
+
+fn render_stats_grid_rows(
+    s: &RunStatsSnapshot,
+    include_shared_resources: bool,
+    p: Palette,
+    narrow: bool,
+) -> Div {
     let hearts_text = format_hearts_summary(s);
     let luck_color = if s.luck > 0.0 {
         p.success
@@ -1708,12 +1934,50 @@ fn render_section_b_stats_matrix(run: &RunRecord, p: Palette, narrow: bool) -> D
         ("钥匙", "KEYS", format!("{:02}", s.keys), p.warning),
     ];
 
+    let rows: Vec<[(&str, &str, String, Rgba); 6]> = if include_shared_resources {
+        vec![row1, row2]
+    } else {
+        vec![row1]
+    };
+
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(10.))
-        // 区块标题行（带精密编号标签 + 可选星象房概率胶囊）
+        .gap(px(8.))
+        .children(rows.into_iter().flat_map(|items| {
+            let columns = if narrow { 3 } else { 6 };
+            items
+                .chunks(columns)
+                .map(|cells| {
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_stretch()
+                        .gap(px(8.))
+                        .children(cells.iter().map(|(label, code, value, color)| {
+                            render_stat_cell(label, code, value.clone(), *color, p)
+                        }))
+                })
+                .collect::<Vec<_>>()
+        }))
+}
+
+fn render_secondary_player_stats_block(
+    sp: &RunPlayerSnapshot,
+    p: Palette,
+    narrow: bool,
+) -> Div {
+    let hearts_text = format_hearts_summary(&sp.stats);
+    let badge_label = format!("P{} · {}", sp.player_index + 1, sp.name_zh);
+    div()
+        .w_full()
+        .pt(px(8.))
+        .border_t_1()
+        .border_color(p.hairline)
+        .flex()
+        .flex_col()
+        .gap(px(8.))
         .child(
             div()
                 .flex()
@@ -1729,50 +1993,27 @@ fn render_section_b_stats_matrix(run: &RunRecord, p: Palette, narrow: bool) -> D
                         .items_center()
                         .gap(px(7.))
                         .child(motion::vektor_status_pill(
-                            "01 · STATS",
+                            badge_label,
                             p.accent,
                             p.accent_soft,
                             p.accent,
                         ))
                         .child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text)
-                                .child("终局属性"),
+                                .child(format!("{} 独立终局面板", sp.name_zh)),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .when_some(s.planetarium_chance, |row, pc| {
-                            row.child(motion::vektor_status_pill(
-                                format!("星象房 {:.1}%", pc.clamp(0.0, 100.0)),
-                                p.info,
-                                p.info_soft,
-                                p.info,
-                            ))
-                        })
-                        .child(motion::vektor_status_pill(
-                            format!("击杀首领 {}", run.total_bosses_killed),
-                            p.text_secondary,
-                            p.card_alt,
-                            p.border,
-                        )),
-                ),
+                .child(motion::vektor_status_pill(
+                    format!("血量 {hearts_text}"),
+                    p.danger,
+                    p.danger_soft,
+                    p.danger,
+                )),
         )
-        .children([row1, row2].into_iter().flat_map(|items| {
-            let columns = if narrow { 3 } else { 6 };
-            items.chunks(columns).map(|cells| {
-                div().w_full().flex().items_stretch().gap(px(8.))
-                    .children(cells.iter().map(|(label, code, value, color)| {
-                        render_stat_cell(label, code, value.clone(), *color, p)
-                    }))
-            }).collect::<Vec<_>>()
-        }))
+        .child(render_stats_grid_rows(&sp.stats, false, p, narrow))
 }
 
 fn render_stat_cell(label_zh: &str, code: &str, value: String, value_fg: Rgba, p: Palette) -> Div {
@@ -1901,6 +2142,9 @@ fn render_section_c_build_wall(
                 .text_color(p.text_muted)
                 .child("本局未记录拾取主动或被动道具。")
         } else {
+            let show_owner = run.character_id == 16
+                || !run.secondary_players.is_empty()
+                || run.items.iter().any(|x| x.owner_index > 0);
             div()
                 .w_full()
                 .flex()
@@ -1911,17 +2155,24 @@ fn render_section_c_build_wall(
                     run.items
                         .iter()
                         .enumerate()
-                        .map(|(idx, it)| render_run_item_tile(app, idx, it, p, cx)),
+                        .map(|(idx, it)| render_run_item_tile(app, idx, it, show_owner, p, cx)),
                 )
         })
         // 底部饰品 & 口袋卡牌/胶囊凹陷条
-        .child(render_accessories_bar(app, &run.trinkets, &run.pockets, p))
+        .child(render_accessories_bar(
+            app,
+            &run.trinkets,
+            &run.pockets,
+            run.character_id == 16 || !run.secondary_players.is_empty(),
+            p,
+        ))
 }
 
 fn render_run_item_tile(
     app: &AtlasApp,
     idx: usize,
     it: &RunItemEntry,
+    show_owner: bool,
     p: Palette,
     cx: &mut Context<AtlasApp>,
 ) -> impl IntoElement {
@@ -1936,11 +2187,27 @@ fn render_run_item_tile(
     } else {
         format!("{} · {}", it.floor_name.trim(), time_text)
     };
+    let owner_tag = if show_owner && !it.owner_name_zh.trim().is_empty() {
+        Some((it.owner_name_zh.clone(), it.owner_index > 0))
+    } else {
+        None
+    };
+    let room_chip = if it.room_type > 1 {
+        let rname = if !it.room_name_zh.trim().is_empty() {
+            it.room_name_zh.clone()
+        } else {
+            room_type_name_zh(u32::from(it.room_type)).to_string()
+        };
+        let (rfg, rbg, rbd) = room_badge_style(it.room_type, p);
+        Some((rname, rfg, rbg, rbd))
+    } else {
+        None
+    };
 
     div()
         .id(SharedString::from(format!("rh-item-tile-{idx}-{item_id}")))
         .cursor_pointer()
-        .w(px(144.))
+        .w(px(148.))
         .p(px(9.))
         .rounded(px(12.))
         .bg(if is_first {
@@ -1955,8 +2222,8 @@ fn render_run_item_tile(
         }))
         .flex()
         .flex_col()
-        .gap(px(6.))
-        // 上排：无框真实 PNG 图标 + 品质 & 首亮/主动标签
+        .gap(px(5.))
+        // 上排：无框真实 PNG 图标 + 品质 & 归属/首亮/主动标签
         .child(
             div()
                 .w_full()
@@ -1995,14 +2262,34 @@ fn render_run_item_tile(
                         .gap(px(3.))
                         .child(
                             div()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(5.))
-                                .bg(q_bg)
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(q_fg)
-                                .child(q_label),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.))
+                                .when_some(owner_tag, |r, (oname, is_p2)| {
+                                    r.child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(if is_p2 { p.accent_soft } else { p.info_soft })
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if is_p2 { p.accent } else { p.info })
+                                            .child(oname),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(q_bg)
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(q_fg)
+                                        .child(q_label),
+                                ),
                         )
                         .when(is_first, |col| {
                             col.child(
@@ -2044,6 +2331,29 @@ fn render_run_item_tile(
                 .truncate()
                 .child(it.name_zh.clone()),
         )
+        // 拾取房间彩色徽标（如有）
+        .when_some(room_chip, |col, (rname, rfg, rbg, rbd)| {
+            col.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(rbg)
+                            .border_1()
+                            .border_color(rbd)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rfg)
+                            .child(rname),
+                    ),
+            )
+        })
         // 下排：拾取楼层与时间
         .child(
             div()
@@ -2059,6 +2369,7 @@ fn render_accessories_bar(
     app: &AtlasApp,
     trinkets: &[RunTrinketEntry],
     pockets: &[String],
+    show_owner: bool,
     p: Palette,
 ) -> Div {
     div()
@@ -2111,6 +2422,23 @@ fn render_accessories_bar(
                                     .object_fit(ObjectFit::Contain),
                             )
                         })
+                        .when(
+                            show_owner && !t.owner_name_zh.trim().is_empty(),
+                            |r| {
+                                let is_p2 = t.owner_index > 0;
+                                r.child(
+                                    div()
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(if is_p2 { p.accent_soft } else { p.info_soft })
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if is_p2 { p.accent } else { p.info })
+                                        .child(t.owner_name_zh.clone()),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .text_xs()
@@ -2214,24 +2542,63 @@ fn resolve_pocket_image(app: &AtlasApp, pk: &str) -> Option<Arc<Image>> {
     app.state.unlockable_image("", cat, 0)
 }
 
-/// Section D — 经过楼层与击杀首领时间轴总结表
+/// Section D — 经过楼层、彩色房间与击杀首领时间轴总结表
 fn render_section_d_floors_table(app: &AtlasApp, run: &RunRecord, p: Palette) -> Div {
     let total_floors = run.floors.len();
+    let has_any_rooms = run.floors.iter().any(|f| {
+        !f.visited_rooms.is_empty()
+            || f.devil_spawned
+            || f.devil_visited
+            || f.angel_spawned
+            || f.angel_visited
+    });
 
     if app.pages.narrow {
-        return div().flex().flex_col().gap(px(8.)).w_full()
-            .child(div().text_sm().font_weight(FontWeight::BOLD).child(format!("经过 {total_floors} 层 · 首领记录")))
-            .when(run.floors.is_empty(), |el| el.child(div().text_xs().text_color(p.text_muted).child("暂无楼层记录")))
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .w_full()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("经过 {total_floors} 层 · 房间与首领记录")),
+            )
+            .when(run.floors.is_empty(), |el| {
+                el.child(div().text_xs().text_color(p.text_muted).child("暂无楼层记录"))
+            })
             .children(run.floors.iter().enumerate().map(|(i, floor)| {
                 let time = format_run_duration(floor.entered_secs as u64);
-                div().flex().flex_col().gap(px(5.)).border_t_1().border_color(p.hairline).pt(px(7.))
-                    .child(div().flex().items_center().flex_wrap().gap(px(8.)).text_sm()
-                        .child(format!("{:02}   {}", i + 1, floor.floor_name_zh))
-                        .child(div().text_xs().text_color(p.text_secondary).child(time))
-                        .child(div().text_xs().text_color(p.warning).child(floor.curse_zh.clone())))
-                    .when(!floor.bosses.is_empty(), |r| r.child(
-                        div().flex().flex_wrap().gap(px(6.)).children(floor.bosses.iter().map(|boss| render_boss_kill_pill(app, boss, p)))
-                    ))
+                let room_chips = render_floor_room_chips(floor, p);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .border_t_1()
+                    .border_color(p.hairline)
+                    .pt(px(7.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .text_sm()
+                            .child(format!("{:02}   {}", i + 1, floor.floor_name_zh))
+                            .child(div().text_xs().text_color(p.text_secondary).child(time))
+                            .child(div().text_xs().text_color(p.warning).child(floor.curse_zh.clone())),
+                    )
+                    .when_some(room_chips, |r, chips| r.child(chips))
+                    .when(!floor.bosses.is_empty(), |r| {
+                        r.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(floor.bosses.iter().map(|boss| render_boss_kill_pill(app, boss, p))),
+                        )
+                    })
             }));
     }
 
@@ -2266,7 +2633,7 @@ fn render_section_d_floors_table(app: &AtlasApp, run: &RunRecord, p: Palette) ->
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text)
-                                .child("经过楼层与击杀首领时间轴"),
+                                .child("经过楼层、彩色房间与击杀首领时间轴"),
                         ),
                 )
                 .child(
@@ -2289,6 +2656,10 @@ fn render_section_d_floors_table(app: &AtlasApp, run: &RunRecord, p: Palette) ->
                         )),
                 ),
         )
+        // 房间配色图例条（仅展示核心房间色标，一目了然）
+        .when(has_any_rooms, |col| {
+            col.child(render_room_color_legend(p))
+        })
         // 开放式无框楼层时间轴表（仅用行间微细线分割）
         .child(
             div()
@@ -2309,7 +2680,7 @@ fn render_section_d_floors_table(app: &AtlasApp, run: &RunRecord, p: Palette) ->
                         .gap(px(10.))
                         .child(
                             div()
-                                .w(px(156.))
+                                .w(px(144.))
                                 .flex_shrink_0()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
@@ -2318,7 +2689,7 @@ fn render_section_d_floors_table(app: &AtlasApp, run: &RunRecord, p: Palette) ->
                         )
                         .child(
                             div()
-                                .w(px(74.))
+                                .w(px(64.))
                                 .flex_shrink_0()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
@@ -2327,7 +2698,7 @@ fn render_section_d_floors_table(app: &AtlasApp, run: &RunRecord, p: Palette) ->
                         )
                         .child(
                             div()
-                                .w(px(152.))
+                                .w(px(116.))
                                 .flex_shrink_0()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
@@ -2337,7 +2708,16 @@ fn render_section_d_floors_table(app: &AtlasApp, run: &RunRecord, p: Palette) ->
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(180.))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_muted)
+                                .child("交易房与经过房间"),
+                        )
+                        .child(
+                            div()
+                                .w(px(210.))
+                                .flex_shrink_0()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text_muted)
@@ -2375,10 +2755,12 @@ fn render_floor_timeline_row(
     let row_bg = if idx % 2 == 0 { p.card } else { p.card_alt };
     let entered_text = format_run_duration(floor.entered_secs as u64);
     let curse = floor.curse_zh.trim();
+    let chapter_dot = floor_chapter_color(floor.stage, floor.stage_type, &floor.floor_name_zh, p);
+    let room_chips = render_floor_room_chips(floor, p);
 
     div()
         .w_full()
-        .px(px(12.))
+        .px(px(10.))
         .py(px(9.))
         .bg(row_bg)
         .when(!is_last, |r| r.border_b_1().border_color(p.border))
@@ -2386,15 +2768,23 @@ fn render_floor_timeline_row(
         .flex_row()
         .items_center()
         .gap(px(10.))
-        // Col 1: 序号 + 楼层名
+        // Col 1: 章节色标 + 序号 + 楼层名
         .child(
             div()
-                .w(px(156.))
+                .w(px(144.))
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(7.))
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w(px(4.))
+                        .h(px(18.))
+                        .rounded(px(2.))
+                        .flex_shrink_0()
+                        .bg(chapter_dot),
+                )
                 .child(
                     div()
                         .w(px(22.))
@@ -2426,7 +2816,7 @@ fn render_floor_timeline_row(
         // Col 2: 进入时间 MM:SS
         .child(
             div()
-                .w(px(74.))
+                .w(px(64.))
                 .flex_shrink_0()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
@@ -2436,7 +2826,7 @@ fn render_floor_timeline_row(
         // Col 3: 楼层诅咒
         .child(
             div()
-                .w(px(152.))
+                .w(px(116.))
                 .flex_shrink_0()
                 .min_w_0()
                 .flex()
@@ -2451,13 +2841,13 @@ fn render_floor_timeline_row(
                 } else {
                     div()
                         .max_w_full()
-                        .px(px(7.))
+                        .px(px(6.))
                         .py(px(2.))
                         .rounded(px(6.))
                         .bg(p.warning_soft)
                         .border_1()
                         .border_color(p.warning)
-                        .text_size(px(10.5))
+                        .text_size(px(10.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.warning)
                         .truncate()
@@ -2465,16 +2855,31 @@ fn render_floor_timeline_row(
                         .into_any_element()
                 }),
         )
-        // Col 4: 击杀首领胶囊列表
+        // Col 4: 交易房与彩色经过房间
         .child(
             div()
                 .flex_1()
+                .min_w(px(180.))
+                .child(match room_chips {
+                    Some(chips) => chips.into_any_element(),
+                    None => div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("—")
+                        .into_any_element(),
+                }),
+        )
+        // Col 5: 击杀首领胶囊列表
+        .child(
+            div()
+                .w(px(210.))
+                .flex_shrink_0()
                 .min_w_0()
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(5.))
                 .when(floor.bosses.is_empty(), |box_el| {
                     box_el.child(div().text_xs().text_color(p.text_muted).child("—"))
                 })
@@ -2485,6 +2890,192 @@ fn render_floor_timeline_row(
                         .map(|b| render_boss_kill_pill(app, b, p)),
                 ),
         )
+}
+
+fn render_room_color_legend(p: Palette) -> Div {
+    let samples: [(u8, &str); 9] = [
+        (14, "恶魔房"),
+        (15, "天使房"),
+        (4, "宝箱房"),
+        (2, "商店"),
+        (5, "首领房"),
+        (7, "隐藏房"),
+        (24, "星象房"),
+        (10, "诅咒/献祭"),
+        (12, "图书馆/骰子"),
+    ];
+    div()
+        .w_full()
+        .px(px(10.))
+        .py(px(6.))
+        .rounded(px(8.))
+        .bg(p.card_alt)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text_muted)
+                .child("房间配色"),
+        )
+        .children(samples.into_iter().map(|(rt, label)| {
+            let (fg, bg, bd) = room_badge_style(rt, p);
+            div()
+                .px(px(6.))
+                .py(px(1.5))
+                .rounded(px(5.))
+                .bg(bg)
+                .border_1()
+                .border_color(bd)
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(label)
+        }))
+}
+
+fn render_floor_room_chips(floor: &RunFloorVisit, p: Palette) -> Option<Div> {
+    let mut chips: Vec<(String, Rgba, Rgba, Rgba)> = Vec::new();
+
+    // 优先醒目展示恶魔房 / 天使房经过状态
+    if floor.devil_visited {
+        let (fg, bg, bd) = room_badge_style(14, p);
+        chips.push(("恶魔房 · 进".into(), fg, bg, bd));
+    } else if floor.devil_spawned {
+        let (fg, bg, _) = room_badge_style(14, p);
+        chips.push(("恶魔房 · 跳过".into(), fg, bg, p.border_strong));
+    }
+    if floor.angel_visited {
+        let (fg, bg, bd) = room_badge_style(15, p);
+        chips.push(("天使房 · 进".into(), fg, bg, bd));
+    } else if floor.angel_spawned {
+        let (fg, bg, _) = room_badge_style(15, p);
+        chips.push(("天使房 · 跳过".into(), fg, bg, p.border_strong));
+    }
+
+    // 追加本层经过的其他彩色特殊房间
+    for &rt in &floor.visited_rooms {
+        if rt <= 1 || rt == 14 || rt == 15 {
+            continue;
+        }
+        let (fg, bg, bd) = room_badge_style(rt, p);
+        let label = match rt {
+            29 => "究极隐藏房".to_string(),
+            5 => "首领房".to_string(),
+            _ => room_type_name_zh(u32::from(rt)).to_string(),
+        };
+        chips.push((label, fg, bg, bd));
+    }
+
+    if chips.is_empty() {
+        return None;
+    }
+
+    Some(
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .children(chips.into_iter().map(|(label, fg, bg, bd)| {
+                div()
+                    .px(px(6.))
+                    .py(px(1.5))
+                    .rounded(px(5.))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(bd)
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .child(label)
+            })),
+    )
+}
+
+/// 按以撒房间类型分配高辨识度语义配色（自动适配羊皮纸/天使/恶魔/深色四套主题）。
+fn room_badge_style(room_type: u8, p: Palette) -> (Rgba, Rgba, Rgba) {
+    let dark = p.dark;
+    let tint = |c: Rgba, a: f32| Rgba {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a,
+    };
+    match room_type {
+        // 恶魔房：深猩红
+        14 => (p.danger, p.danger_soft, p.danger),
+        // 天使房：天穹蓝
+        15 => (p.info, p.info_soft, p.info),
+        // 宝箱房 / 藏宝库：琥珀金
+        4 | 20 => {
+            let fg = if dark { rgb(0xF0C05A) } else { rgb(0x9E670E) };
+            (fg, tint(fg, if dark { 0.20 } else { 0.14 }), tint(fg, 0.55))
+        }
+        // 商店 / 黑市：暖青铜棕
+        2 | 22 => {
+            let fg = if dark { rgb(0xD8A86C) } else { rgb(0x835424) };
+            (fg, tint(fg, if dark { 0.20 } else { 0.13 }), tint(fg, 0.52))
+        }
+        // 星象房：星云靛紫
+        24 => {
+            let fg = if dark { rgb(0xB4A3FF) } else { rgb(0x553FB0) };
+            (fg, tint(fg, if dark { 0.22 } else { 0.13 }), tint(fg, 0.55))
+        }
+        // 隐藏房 / 超级隐藏房：石板青灰
+        7 | 8 => {
+            let fg = if dark { rgb(0x88C6D6) } else { rgb(0x366470) };
+            (fg, tint(fg, if dark { 0.20 } else { 0.13 }), tint(fg, 0.52))
+        }
+        // 究极隐藏房：绯红
+        29 => {
+            let fg = if dark { rgb(0xF284A6) } else { rgb(0xAD2650) };
+            (fg, tint(fg, if dark { 0.22 } else { 0.14 }), tint(fg, 0.55))
+        }
+        // 诅咒房 / 献祭房：暗酒红
+        10 | 13 => {
+            let fg = if dark { rgb(0xE07C9C) } else { rgb(0x872346) };
+            (fg, tint(fg, if dark { 0.20 } else { 0.13 }), tint(fg, 0.52))
+        }
+        // 首领房 / 小头目房 / 车轮战：焦橙
+        5 | 6 | 17 => (p.accent, p.accent_soft, p.accent),
+        // 图书馆 / 骰子房：翡翠绿
+        12 | 21 => (p.success, p.success_soft, p.success),
+        // 其他特殊房间（游乐厅 / 挑战房 / 卧室 / 地道 / 错误房）
+        _ => {
+            let fg = if dark { rgb(0xC5B5A0) } else { rgb(0x615648) };
+            (fg, tint(fg, if dark { 0.18 } else { 0.11 }), p.border_strong)
+        }
+    }
+}
+
+/// 楼层章节引导竖条色彩（按章节氛围区分地下室/洞穴/深牢/子宫/教堂/阴间/宝箱/虚空/家）。
+fn floor_chapter_color(stage: u8, stage_type: u8, floor_name: &str, p: Palette) -> Rgba {
+    if floor_name.contains("虚空") || stage == 12 {
+        rgb(0x6A4EC2)
+    } else if floor_name.contains("家") || stage == 13 {
+        rgb(0xC89432)
+    } else if floor_name.contains("教堂") || floor_name.contains("宝箱") {
+        p.info
+    } else if floor_name.contains("阴间") || floor_name.contains("黑暗") || floor_name.contains("子宫") || floor_name.contains("尸") {
+        p.danger
+    } else if stage_type == 4 || stage_type == 5 {
+        rgb(0x3B7D8C)
+    } else if stage <= 2 {
+        rgb(0xA67542)
+    } else if stage <= 4 {
+        rgb(0x4E757E)
+    } else if stage <= 6 {
+        rgb(0x5E5866)
+    } else {
+        p.accent
+    }
 }
 
 fn render_boss_kill_pill(app: &AtlasApp, boss: &RunBossKill, p: Palette) -> Div {

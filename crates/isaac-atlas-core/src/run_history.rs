@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::analyzer::AnalysisReport;
-use crate::log_radar::{floor_name_zh, map_player_subtype_to_character_id};
+use crate::log_radar::{floor_name_zh, map_player_subtype_to_character_id, room_type_name_zh};
 use crate::model::{Catalog, GameVersion, ItemDef, MarkKind, UnlockableCategory};
 use crate::save_editor::civil_from_days;
 
@@ -88,6 +88,16 @@ pub struct RunStatsSnapshot {
     pub planetarium_chance: Option<f32>,
 }
 
+/// 双人/副角色（如雅各与以扫中的以扫、堕化遗骸的灵魂）结束面板快照。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunPlayerSnapshot {
+    pub player_index: u8,
+    pub player_type: u32,
+    pub name_zh: String,
+    pub stats: RunStatsSnapshot,
+}
+
 /// 单局内拾取的道具记录。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -100,6 +110,10 @@ pub struct RunItemEntry {
     pub elapsed_secs: u32,
     pub first_time_collected: bool,
     pub is_active: bool,
+    pub owner_index: u8,
+    pub owner_name_zh: String,
+    pub room_type: u8,
+    pub room_name_zh: String,
 }
 
 /// 单局内持有的饰品记录。
@@ -109,6 +123,8 @@ pub struct RunTrinketEntry {
     pub id: u32,
     pub name_zh: String,
     pub golden: bool,
+    pub owner_index: u8,
+    pub owner_name_zh: String,
 }
 
 /// 单层内击杀的头目记录。
@@ -132,6 +148,11 @@ pub struct RunFloorVisit {
     pub curse_zh: String,
     pub entered_secs: u32,
     pub bosses: Vec<RunBossKill>,
+    pub visited_rooms: Vec<u8>,
+    pub devil_spawned: bool,
+    pub devil_visited: bool,
+    pub angel_spawned: bool,
+    pub angel_visited: bool,
 }
 
 /// 单局完整战绩记录。
@@ -150,6 +171,7 @@ pub struct RunRecord {
     pub duration_secs: u32,
     pub is_short_reset: bool,
     pub stats: RunStatsSnapshot,
+    pub secondary_players: Vec<RunPlayerSnapshot>,
     pub items: Vec<RunItemEntry>,
     pub trinkets: Vec<RunTrinketEntry>,
     pub pockets: Vec<String>,
@@ -509,6 +531,8 @@ struct RawLuaRun {
     frame_count: Option<u64>,
     stats: Option<RunStatsSnapshot>,
     #[serde(default, deserialize_with = "deserialize_lua_vec")]
+    secondary_players: Vec<RawLuaSecondaryPlayer>,
+    #[serde(default, deserialize_with = "deserialize_lua_vec")]
     items: Vec<RawLuaItemInput>,
     #[serde(default, deserialize_with = "deserialize_lua_vec")]
     trinkets: Vec<RawLuaTrinketInput>,
@@ -530,6 +554,16 @@ enum RawLuaItemInput {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+struct RawLuaSecondaryPlayer {
+    player_index: u8,
+    player_type: u32,
+    #[serde(alias = "name", alias = "name_zh")]
+    name_zh: Option<String>,
+    stats: Option<RunStatsSnapshot>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct RawLuaItem {
     #[serde(alias = "item_id", alias = "collectible_id")]
     id: u32,
@@ -546,6 +580,11 @@ struct RawLuaItem {
     first_time_collected: Option<bool>,
     #[serde(alias = "active")]
     is_active: Option<bool>,
+    owner_index: Option<u8>,
+    owner_player_type: Option<u32>,
+    owner_name_zh: Option<String>,
+    room_type: Option<u8>,
+    room_name_zh: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -563,6 +602,9 @@ struct RawLuaTrinket {
     #[serde(alias = "name")]
     name_zh: Option<String>,
     golden: Option<bool>,
+    owner_index: Option<u8>,
+    owner_player_type: Option<u32>,
+    owner_name_zh: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -579,6 +621,16 @@ struct RawLuaFloor {
     entered_secs: u32,
     #[serde(default, deserialize_with = "deserialize_lua_vec")]
     bosses: Vec<RawLuaBoss>,
+    #[serde(default, alias = "rooms", deserialize_with = "deserialize_lua_vec")]
+    visited_rooms: Vec<u8>,
+    #[serde(default)]
+    devil_spawned: bool,
+    #[serde(default)]
+    devil_visited: bool,
+    #[serde(default)]
+    angel_spawned: bool,
+    #[serde(default)]
+    angel_visited: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -733,6 +785,31 @@ impl<'a> EnrichmentIndex<'a> {
                 first_time_ids.insert(ri.id);
             }
 
+            let owner_index = ri.owner_index.unwrap_or_else(|| {
+                if ri.owner_player_type == Some(20) {
+                    1
+                } else {
+                    0
+                }
+            });
+            let owner_name_zh = ri
+                .owner_name_zh
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    resolve_owner_name_zh(owner_index, ri.owner_player_type, character_id)
+                });
+            let room_type = ri.room_type.unwrap_or(0);
+            let room_name_zh = ri
+                .room_name_zh
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if room_type > 1 {
+                        room_type_name_zh(u32::from(room_type)).to_string()
+                    } else {
+                        String::new()
+                    }
+                });
+
             items.push(RunItemEntry {
                 id: ri.id,
                 name_zh,
@@ -742,6 +819,10 @@ impl<'a> EnrichmentIndex<'a> {
                 elapsed_secs: ri.elapsed_secs,
                 first_time_collected,
                 is_active,
+                owner_index,
+                owner_name_zh,
+                room_type,
+                room_name_zh,
             });
         }
 
@@ -773,14 +854,61 @@ impl<'a> EnrichmentIndex<'a> {
                         .filter(|s| !s.trim().is_empty() && !s.trim().starts_with('#'))
                 })
                 .unwrap_or_else(|| format!("饰品 #{base_id}"));
+            let owner_index = rt.owner_index.unwrap_or_else(|| {
+                if rt.owner_player_type == Some(20) {
+                    1
+                } else {
+                    0
+                }
+            });
+            let owner_name_zh = rt
+                .owner_name_zh
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    resolve_owner_name_zh(owner_index, rt.owner_player_type, character_id)
+                });
             trinkets.push(RunTrinketEntry {
                 id: base_id,
                 name_zh,
                 golden,
+                owner_index,
+                owner_name_zh,
             });
         }
 
-        // 楼层与头目击杀富化（若存在有效 stage，优先映射为统一灰机中文层名）
+        // 双人/副角色面板富化（如表雅各和以扫的以扫独立面板）
+        let secondary_players: Vec<RunPlayerSnapshot> = raw
+            .secondary_players
+            .into_iter()
+            .map(|sp| {
+                let name_zh = sp
+                    .name_zh
+                    .filter(|s| !s.trim().is_empty() && !s.trim().starts_with('#'))
+                    .unwrap_or_else(|| {
+                        if sp.player_type == 20 {
+                            "以扫".to_string()
+                        } else if sp.player_type == 40 {
+                            "堕化遗骸·灵魂".to_string()
+                        } else if let Some(cid) = map_player_subtype_to_character_id(sp.player_type)
+                        {
+                            self.chars_by_id
+                                .get(&cid)
+                                .map(|s| (*s).to_string())
+                                .unwrap_or_else(|| format!("副角色 P{}", sp.player_index + 1))
+                        } else {
+                            format!("副角色 P{}", sp.player_index + 1)
+                        }
+                    });
+                RunPlayerSnapshot {
+                    player_index: sp.player_index,
+                    player_type: sp.player_type,
+                    name_zh,
+                    stats: sp.stats.unwrap_or_default(),
+                }
+            })
+            .collect();
+
+        // 楼层与头目击杀富化（若存在有效 stage，优先映射为统一灰机中文层名，并汇总房间与交易房经过状态）
         let mut floors: Vec<RunFloorVisit> = raw
             .floors
             .into_iter()
@@ -797,6 +925,16 @@ impl<'a> EnrichmentIndex<'a> {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| curse_mask_to_zh(rf.curse_mask.unwrap_or(0)));
                 let bosses = rf.bosses.into_iter().map(enrich_boss).collect();
+                let mut visited_rooms = Vec::new();
+                for rt in rf.visited_rooms {
+                    if rt > 1 && !visited_rooms.contains(&rt) {
+                        visited_rooms.push(rt);
+                    }
+                }
+                let devil_visited = rf.devil_visited || visited_rooms.contains(&14);
+                let devil_spawned = rf.devil_spawned || devil_visited;
+                let angel_visited = rf.angel_visited || visited_rooms.contains(&15);
+                let angel_spawned = rf.angel_spawned || angel_visited;
                 RunFloorVisit {
                     stage: rf.stage,
                     stage_type: rf.stage_type,
@@ -804,6 +942,11 @@ impl<'a> EnrichmentIndex<'a> {
                     curse_zh,
                     entered_secs: rf.entered_secs,
                     bosses,
+                    visited_rooms,
+                    devil_spawned,
+                    devil_visited,
+                    angel_spawned,
+                    angel_visited,
                 }
             })
             .collect();
@@ -828,6 +971,11 @@ impl<'a> EnrichmentIndex<'a> {
                     curse_zh: String::new(),
                     entered_secs: kill.killed_secs,
                     bosses: vec![kill],
+                    visited_rooms: Vec::new(),
+                    devil_spawned: false,
+                    devil_visited: false,
+                    angel_spawned: false,
+                    angel_visited: false,
                 });
             } else if let Some(last_floor) = floors.last_mut() {
                 last_floor.bosses.push(kill);
@@ -839,6 +987,11 @@ impl<'a> EnrichmentIndex<'a> {
                     curse_zh: String::new(),
                     entered_secs: kill.killed_secs,
                     bosses: vec![kill],
+                    visited_rooms: Vec::new(),
+                    devil_spawned: false,
+                    devil_visited: false,
+                    angel_spawned: false,
+                    angel_visited: false,
                 });
             }
         }
@@ -885,6 +1038,7 @@ impl<'a> EnrichmentIndex<'a> {
             duration_secs,
             is_short_reset,
             stats: raw.stats.unwrap_or_default(),
+            secondary_players,
             items,
             trinkets,
             pockets: raw.pockets,
@@ -893,6 +1047,24 @@ impl<'a> EnrichmentIndex<'a> {
             first_time_items_count: first_time_ids.len() as u32,
             notes: raw.notes.unwrap_or_default(),
         }
+    }
+}
+
+fn resolve_owner_name_zh(
+    owner_index: u8,
+    owner_player_type: Option<u32>,
+    run_character_id: u8,
+) -> String {
+    if owner_player_type == Some(20) || (run_character_id == 16 && owner_index == 1) {
+        "以扫".to_string()
+    } else if owner_player_type == Some(19) || (run_character_id == 16 && owner_index == 0) {
+        "雅各".to_string()
+    } else if owner_player_type == Some(40) {
+        "灵魂".to_string()
+    } else if owner_index > 0 {
+        format!("P{}", owner_index + 1)
+    } else {
+        String::new()
     }
 }
 
@@ -1479,6 +1651,53 @@ mod tests {
         assert!(parsed_runs[0].pockets.is_empty());
         assert!(parsed_runs[0].trinkets.is_empty());
         assert_eq!(parsed_runs[0].floors.len(), 1);
+
+        // v0.6.0 双角色（雅各与以扫）+ 恶魔/天使房经过 + 彩色房间归属回归测试
+        let lua_v06_dual_rooms = r#"{
+            "version": 1,
+            "config": {"enabled": false, "record_runs": true},
+            "runs": [
+                {
+                    "seed": "DUAL 5678",
+                    "player_type": 19,
+                    "difficulty": 1,
+                    "outcome": "victory",
+                    "duration_secs": 2400,
+                    "frame_count": 72000,
+                    "stats": {"speed": 1.25, "tears": 4.2, "damage": 9.8, "range": 7.5, "shot_speed": 1.1, "luck": 1.0},
+                    "secondary_players": [
+                        {
+                            "player_index": 1,
+                            "player_type": 20,
+                            "name": "以扫",
+                            "stats": {"speed": 1.25, "tears": 3.8, "damage": 14.5, "range": 6.8, "shot_speed": 1.0, "luck": -1.0}
+                        }
+                    ],
+                    "items": [
+                        {"id": 118, "floor_name": "Basement II", "elapsed_secs": 220, "owner_index": 1, "owner_player_type": 20, "room_type": 14},
+                        {"id": 580, "floor_name": "Depths I", "elapsed_secs": 900, "owner_index": 1, "owner_player_type": 20, "room_type": 15}
+                    ],
+                    "trinkets": [{"id": 53, "owner_index": 1, "owner_player_type": 20}],
+                    "pockets": ["[以扫] The Fool"],
+                    "floors": [
+                        {"stage": 2, "stage_type": 0, "entered_secs": 180, "visited_rooms": [4, 2, 5, 14], "devil_spawned": true, "devil_visited": true, "bosses": []},
+                        {"stage": 4, "stage_type": 0, "entered_secs": 600, "visited_rooms": [4, 7, 5, 15], "angel_spawned": true, "angel_visited": true, "bosses": []}
+                    ]
+                }
+            ]
+        }"#;
+        let dual_runs = parse_lua_mod_save_payload(lua_v06_dual_rooms, &catalog, None).unwrap();
+        assert_eq!(dual_runs.len(), 1);
+        let dr = &dual_runs[0];
+        assert_eq!(dr.secondary_players.len(), 1);
+        assert_eq!(dr.secondary_players[0].name_zh, "以扫");
+        assert!((dr.secondary_players[0].stats.damage - 14.5).abs() < 0.01);
+        assert_eq!(dr.items[0].owner_name_zh, "以扫");
+        assert_eq!(dr.items[0].room_name_zh, "恶魔房");
+        assert_eq!(dr.items[1].room_name_zh, "天使房");
+        assert!(dr.floors[0].devil_visited);
+        assert!(dr.floors[1].angel_visited);
+        assert_eq!(dr.trinkets[0].owner_name_zh, "以扫");
     }
 
     #[test]

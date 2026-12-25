@@ -9,7 +9,7 @@ local mod = RegisterMod("IsaacAtlas Native HUD", 1)
 local game = Game()
 local itemConfig = Isaac.GetItemConfig()
 
-local MOD_VERSION = "0.5.1"
+local MOD_VERSION = "0.6.0"
 local MAX_SAVED_RUNS = 15
 
 --------------------------------------------------------------------------------
@@ -42,6 +42,9 @@ local ARRAY_KEYS = {
     pockets = true,
     floors = true,
     bosses = true,
+    visited_rooms = true,
+    rooms = true,
+    secondary_players = true,
 }
 
 local function encode_val(val, force_array)
@@ -228,7 +231,11 @@ local function load_persisted_once()
         if type(decoded) == "table" then
             if type(decoded.config) == "table" then
                 for k, v in pairs(DEFAULT_CONFIG) do
-                    persisted.config[k] = decoded.config[k] ~= nil and decoded.config[k] or v
+                    if decoded.config[k] ~= nil then
+                        persisted.config[k] = decoded.config[k]
+                    else
+                        persisted.config[k] = v
+                    end
                 end
             end
             if type(decoded.runs) == "table" then
@@ -377,7 +384,6 @@ local hudCache = {
 local toastText = nil
 local toastFrames = 0
 local TOAST_MAX_FRAMES = 210
-local userHiddenByHotkey = false
 local prevMcmVisible = false
 
 local function invalidate_hud_cache()
@@ -511,6 +517,85 @@ local function resolve_item_name(item_id)
     return (cfg and cfg.Name and #cfg.Name > 0) and cfg.Name or ("C" .. tostring(item_id))
 end
 
+local function resolve_player_index(player)
+    if not player then return 0, 0 end
+    local target_hash = GetPtrHash and GetPtrHash(player) or nil
+    local num_players = game:GetNumPlayers() or 1
+    if target_hash then
+        for pi = 0, num_players - 1 do
+            local pl = Isaac.GetPlayer(pi)
+            if pl and GetPtrHash(pl) == target_hash then
+                return pi, pl:GetPlayerType() or 0
+            end
+        end
+    end
+    local pt = player:GetPlayerType() or 0
+    if pt == 20 then return 1, pt end
+    return 0, pt
+end
+
+local function refresh_floor_deal_status(floor)
+    if not floor then return end
+    pcall(function()
+        local level = game:GetLevel()
+        local room = game:GetRoom()
+        if room then
+            local rt = room:GetType()
+            if rt == RoomType.ROOM_DEVIL then
+                floor.devil_spawned = true
+                floor.devil_visited = true
+            elseif rt == RoomType.ROOM_ANGEL then
+                floor.angel_spawned = true
+                floor.angel_visited = true
+            end
+            for slot = 0, 7 do
+                local door = room:GetDoor(slot)
+                if door then
+                    if door.TargetRoomType == RoomType.ROOM_DEVIL then
+                        floor.devil_spawned = true
+                    elseif door.TargetRoomType == RoomType.ROOM_ANGEL then
+                        floor.angel_spawned = true
+                    end
+                end
+            end
+        end
+        if level and level.GetRoomByIdx then
+            local devil_idx = (GridRooms and GridRooms.ROOM_DEVIL_IDX) or -1
+            local desc = level:GetRoomByIdx(devil_idx)
+            if desc and desc.Data then
+                local dt = desc.Data.Type
+                if dt == RoomType.ROOM_DEVIL then
+                    floor.devil_spawned = true
+                    if (desc.VisitedCount or 0) > 0 then
+                        floor.devil_visited = true
+                    end
+                elseif dt == RoomType.ROOM_ANGEL then
+                    floor.angel_spawned = true
+                    if (desc.VisitedCount or 0) > 0 then
+                        floor.angel_visited = true
+                    end
+                end
+            end
+        end
+    end)
+end
+
+local function record_current_room_visit()
+    if not activeRun then return end
+    local floor = activeRun.floors[#activeRun.floors]
+    if not floor then return end
+    local room = game:GetRoom()
+    if not room then return end
+    local rt = room:GetType() or 0
+    if rt > 1 then
+        if not activeRun.floor_room_seen[rt] then
+            activeRun.floor_room_seen[rt] = true
+            floor.visited_rooms[#floor.visited_rooms + 1] = rt
+        end
+    end
+    refresh_floor_deal_status(floor)
+end
+
 local function record_current_floor()
     if not activeRun then return end
     local level = game:GetLevel()
@@ -519,8 +604,10 @@ local function record_current_floor()
     local elapsed = get_elapsed_secs()
     local last = activeRun.floors[#activeRun.floors]
     if last and last.stage == stage and last.stage_type == stage_type and math.abs(elapsed - last.entered_secs) <= 2 then
+        record_current_room_visit()
         return
     end
+    activeRun.floor_room_seen = {}
     activeRun.floors[#activeRun.floors + 1] = {
         stage = stage,
         stage_type = stage_type,
@@ -528,24 +615,38 @@ local function record_current_floor()
         curses = level:GetCurses() or 0,
         entered_secs = elapsed,
         bosses = {},
+        visited_rooms = {},
+        devil_spawned = false,
+        devil_visited = false,
+        angel_spawned = false,
+        angel_visited = false,
     }
+    record_current_room_visit()
 end
 
-local function record_collected_item(id, trigger_toast)
+local function record_collected_item(id, trigger_toast, player_index, player_type)
     if not activeRun or not id or id <= 0 then return end
-    if activeRun.seen_items[id] then return end
-    activeRun.seen_items[id] = true
+    local pidx = player_index or 0
+    local ptype = player_type or 0
+    local seen_key = tostring(pidx) .. ":" .. tostring(id)
+    if activeRun.seen_items[seen_key] then return end
+    activeRun.seen_items[seen_key] = true
 
     local cfg = itemConfig:GetCollectible(id)
     local is_active = cfg and (cfg.Type == ItemType.ITEM_ACTIVE) or false
     local first_time = syncData.synced and (not syncData.collected[id]) or false
     local floor_name = #activeRun.floors > 0 and (activeRun.floors[#activeRun.floors].floor_name or "") or ""
+    local room = game:GetRoom()
+    local rtype = room and (room:GetType() or 0) or 0
     activeRun.items[#activeRun.items + 1] = {
         id = id,
         floor_name = floor_name,
         elapsed_secs = get_elapsed_secs(),
         first_time_collected = first_time,
         is_active = is_active,
+        owner_index = pidx,
+        owner_player_type = ptype,
+        room_type = rtype,
     }
     if first_time then
         syncData.collected[id] = true
@@ -569,14 +670,20 @@ local function reset_active_run()
         seen_items = {},
         items = {},
         floors = {},
+        floor_room_seen = {},
         boss_seen_in_room = {},
     }
     record_current_floor()
-    if player then
-        -- 仅捕获初始自带主动道具，不在开局扫 732 项
-        for slot = 0, 1 do
-            local aid = player:GetActiveItem(slot)
-            if aid and aid > 0 then record_collected_item(aid, false) end
+    -- 仅捕获各角色初始自带主动道具，不在开局扫 732 项
+    local num_players = game:GetNumPlayers() or 1
+    for pi = 0, num_players - 1 do
+        local pl = Isaac.GetPlayer(pi)
+        if pl then
+            local pt = pl:GetPlayerType() or 0
+            for slot = 0, 1 do
+                local aid = pl:GetActiveItem(slot)
+                if aid and aid > 0 then record_collected_item(aid, false, pi, pt) end
+            end
         end
     end
     invalidate_hud_cache()
@@ -591,9 +698,11 @@ local function capture_final_items_if_missed()
     for pi = 0, num_players - 1 do
         local pl = Isaac.GetPlayer(pi)
         if pl then
+            local pt = pl:GetPlayerType() or 0
             for id = 1, max_id do
-                if not activeRun.seen_items[id] and pl:HasCollectible(id, true) then
-                    record_collected_item(id, false)
+                local seen_key = tostring(pi) .. ":" .. tostring(id)
+                if not activeRun.seen_items[seen_key] and pl:HasCollectible(id, true) then
+                    record_collected_item(id, false, pi, pt)
                 end
             end
         end
@@ -640,6 +749,35 @@ local function capture_stats_snapshot(player)
     }
 end
 
+local function capture_secondary_players()
+    local out = {}
+    local num_players = game:GetNumPlayers() or 1
+    for pi = 1, num_players - 1 do
+        local pl = Isaac.GetPlayer(pi)
+        if pl then
+            local pt = pl:GetPlayerType() or 0
+            local is_sub = false
+            pcall(function()
+                if pl.IsSubPlayer then is_sub = pl:IsSubPlayer() end
+            end)
+            -- 始终保留以扫 (20) / 堕化遗骸灵魂 (40) 或任意真实双人副角色
+            if pt == 20 or pt == 40 or not is_sub then
+                local pname = (pt == 20 and "以扫")
+                    or (pt == 40 and "堕化遗骸·灵魂")
+                    or (pl.GetName and pl:GetName())
+                    or ("P" .. tostring(pi + 1))
+                out[#out + 1] = {
+                    player_index = pi,
+                    player_type = pt,
+                    name = pname,
+                    stats = capture_stats_snapshot(pl),
+                }
+            end
+        end
+    end
+    return out
+end
+
 local function capture_trinkets()
     local out = {}
     local seen = {}
@@ -647,14 +785,22 @@ local function capture_trinkets()
     for pi = 0, num_players - 1 do
         local pl = Isaac.GetPlayer(pi)
         if pl then
+            local pt = pl:GetPlayerType() or 0
             for slot = 0, 1 do
                 local tid = pl:GetTrinket(slot)
-                if tid and tid > 0 and not seen[tid] then
-                    seen[tid] = true
+                local key = tostring(pi) .. ":" .. tostring(tid)
+                if tid and tid > 0 and not seen[key] then
+                    seen[key] = true
                     local golden = tid >= 32768
                     local base_id = golden and (tid - 32768) or tid
                     local cfg = itemConfig:GetTrinket(base_id)
-                    out[#out + 1] = { id = base_id, name = cfg and cfg.Name or ("T" .. tostring(base_id)), golden = golden }
+                    out[#out + 1] = {
+                        id = base_id,
+                        name = cfg and cfg.Name or ("T" .. tostring(base_id)),
+                        golden = golden,
+                        owner_index = pi,
+                        owner_player_type = pt,
+                    }
                 end
             end
         end
@@ -668,17 +814,24 @@ local function capture_pockets()
     for pi = 0, num_players - 1 do
         local pl = Isaac.GetPlayer(pi)
         if pl then
+            local pt = pl:GetPlayerType() or 0
+            local pfx = ""
+            if pt == 20 then
+                pfx = "[以扫] "
+            elseif pi > 0 then
+                pfx = "[P" .. tostring(pi + 1) .. "] "
+            end
             for slot = 0, 3 do
                 local ok_c, cid = pcall(function() return pl:GetCard(slot) end)
                 if ok_c and cid and cid > 0 then
                     local cfg = itemConfig:GetCard(cid)
-                    out[#out + 1] = cfg and cfg.Name or ("Card #" .. tostring(cid))
+                    out[#out + 1] = pfx .. (cfg and cfg.Name or ("Card #" .. tostring(cid)))
                 else
                     local ok_p, pcol = pcall(function() return pl:GetPill(slot) end)
                     if ok_p and pcol and pcol > 0 then
                         local peff = game:GetItemPool():GetPillEffect(pcol, pl)
                         local cfg = itemConfig:GetPillEffect(peff)
-                        out[#out + 1] = cfg and cfg.Name or ("Pill #" .. tostring(peff))
+                        out[#out + 1] = pfx .. (cfg and cfg.Name or ("Pill #" .. tostring(peff)))
                     end
                 end
             end
@@ -696,6 +849,9 @@ local function finalize_and_record_run(outcome_kind)
     end
     local player = Isaac.GetPlayer(0)
     if not player then return end
+    if #activeRun.floors > 0 then
+        refresh_floor_deal_status(activeRun.floors[#activeRun.floors])
+    end
     capture_final_items_if_missed()
 
     local payload = {
@@ -708,6 +864,7 @@ local function finalize_and_record_run(outcome_kind)
         duration_secs = duration,
         frame_count = game:GetFrameCount() or 0,
         stats = capture_stats_snapshot(player),
+        secondary_players = capture_secondary_players(),
         items = activeRun.items,
         trinkets = capture_trinkets(),
         pockets = capture_pockets(),
@@ -744,14 +901,18 @@ mod:AddCallback(ModCallbacks.MC_POST_NEW_LEVEL, function()
 end)
 
 mod:AddCallback(ModCallbacks.MC_POST_NEW_ROOM, function()
-    if activeRun then activeRun.boss_seen_in_room = {} end
+    if activeRun then
+        activeRun.boss_seen_in_room = {}
+        record_current_room_visit()
+    end
 end)
 
--- Repentance+ 原生增量拾取回调（0 轮询、0 732 循环，覆盖主副角色如雅各与以扫！）
+-- Repentance+ 原生增量拾取回调（0 轮询、0 732 循环，覆盖主副角色如雅各与以扫，并区分归属与房间！）
 if ModCallbacks.MC_POST_ADD_COLLECTIBLE then
     mod:AddCallback(ModCallbacks.MC_POST_ADD_COLLECTIBLE, function(_, collectibleType, charge, firstTime, slot, varData, player)
         if not activeRun then return end
-        record_collected_item(collectibleType, true)
+        local pidx, ptype = resolve_player_index(player)
+        record_collected_item(collectibleType, true, pidx, ptype)
     end)
 end
 
@@ -780,6 +941,13 @@ mod:AddCallback(ModCallbacks.MC_POST_NPC_DEATH, function(_, npc)
         killed_secs = get_elapsed_secs(),
     }
     activeRun.last_boss_name = key
+    refresh_floor_deal_status(floor)
+end)
+
+mod:AddCallback(ModCallbacks.MC_PRE_SPAWN_CLEAN_AWARD, function()
+    if activeRun and #activeRun.floors > 0 then
+        refresh_floor_deal_status(activeRun.floors[#activeRun.floors])
+    end
 end)
 
 mod:AddCallback(ModCallbacks.MC_POST_GAME_END, function(_, isGameOver)
@@ -789,7 +957,8 @@ end)
 mod:AddCallback(ModCallbacks.MC_PRE_GAME_EXIT, function(_, shouldSave)
     if not shouldSave then
         finalize_and_record_run("reset")
-    elseif configDirty then
+    end
+    if configDirty then
         flush_persisted_data()
     end
 end)
@@ -836,13 +1005,14 @@ mod:AddCallback(ModCallbacks.MC_POST_RENDER, function()
     if mcmVis then return end
 
     local cfg = persisted.config
-    if not cfg.enabled then return end
 
-    -- 游戏内快捷显隐热键（默认 F8）
+    -- 游戏内快捷显隐热键（默认 F8）：直接持久化到 enabled，重启后保持关闭/开启状态
     if cfg.toggle_key and cfg.toggle_key > 0 and Input.IsButtonTriggered(cfg.toggle_key, 0) then
-        userHiddenByHotkey = not userHiddenByHotkey
+        cfg.enabled = not cfg.enabled
+        invalidate_hud_cache()
+        flush_persisted_data()
     end
-    if userHiddenByHotkey then return end
+    if not cfg.enabled then return end
 
     local hud = game:GetHUD()
     if hud and not hud:IsVisible() then return end
@@ -932,6 +1102,11 @@ local function mark_cfg_dirty()
     invalidate_hud_cache()
 end
 
+local function save_cfg_immediately()
+    invalidate_hud_cache()
+    flush_persisted_data()
+end
+
 local function register_mcm()
     if not ModConfigMenu then return end
     local CAT = "IsaacAtlas"
@@ -951,8 +1126,8 @@ local function register_mcm()
         Type = ModConfigMenu.OptionType.BOOLEAN,
         CurrentSetting = function() return persisted.config.enabled end,
         Display = function() return "启用原生 HUD: " .. (persisted.config.enabled and "开启" or "关闭") end,
-        OnChange = function(v) persisted.config.enabled = v; mark_cfg_dirty() end,
-        Info = { "控制游戏内透明长方形 HUD 卡片的总开关" },
+        OnChange = function(v) persisted.config.enabled = v; save_cfg_immediately() end,
+        Info = { "控制游戏内透明长方形 HUD 卡片的总开关（修改立即保存，重启游戏后保持状态）" },
     })
 
     ModConfigMenu.AddSetting(CAT, SUB_HUD, {

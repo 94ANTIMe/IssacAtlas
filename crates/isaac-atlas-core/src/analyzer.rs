@@ -487,7 +487,7 @@ fn build_recommendations(
             recs
         }
         RouteStrategy::MultiTargetSingleRun => {
-            // 仅把路线兼容的未达成标记组合成一局（绝对不混搭 Mother / Beast / Greedier / Chest / DarkRoom）
+            // 仅把路线兼容的「真正未解锁」目标组合成一局（跳过已解锁成就及已拥有/已收集奖励道具）
             let mut by_char: BTreeMap<u32, Vec<(&MarkKind, &crate::model::MarkRewardDef)>> =
                 BTreeMap::new();
             for mr in &catalog.mark_rewards {
@@ -497,13 +497,19 @@ fn build_recommendations(
                 if mr.mark_kind == MarkKind::AllHard {
                     continue;
                 }
-                let mark_done = save.mark_for(mr.character_id, mr.mark_kind).is_hard();
                 let ach_done = mr
                     .achievement_id
                     .map(|aid| save.is_achievement_unlocked(aid))
                     .unwrap_or(false);
-                if mark_done && ach_done {
+                if ach_done {
                     continue;
+                }
+                if let Some(iid) = mr.reward_item_id {
+                    if let Some(it) = item_map.get(&iid) {
+                        if it.state != ItemState::Locked || it.collected {
+                            continue;
+                        }
+                    }
                 }
                 by_char.entry(mr.character_id).or_default().push((&mr.mark_kind, mr));
             }
@@ -596,7 +602,7 @@ fn build_recommendations(
             recs
         }
         RouteStrategy::AllAchievementsFirst => {
-            // 全成就优先：即使奖励道具（例如错误王冠）成就已解锁，只要对应通关标记仍缺失，依然提示补标记！
+            // 全成就优先：严格仅展示尚未解锁的成就与道具（已解锁或已收集拥有的道具自动过滤，不再出现）
             let mut recs = Vec::new();
             for mr in &catalog.mark_rewards {
                 if mr.verification_status != VerificationStatus::Verified {
@@ -612,8 +618,15 @@ fn build_recommendations(
                     .map(|aid| save.is_achievement_unlocked(aid))
                     .unwrap_or(false);
 
-                if !mark_missing && ach_unlocked {
+                if ach_unlocked || !mark_missing {
                     continue;
+                }
+                if let Some(iid) = mr.reward_item_id {
+                    if let Some(it) = item_map.get(&iid) {
+                        if it.state != ItemState::Locked || it.collected {
+                            continue;
+                        }
+                    }
                 }
 
                 let reward_quality = mr
@@ -621,20 +634,12 @@ fn build_recommendations(
                     .and_then(|iid| catalog.items.iter().find(|i| i.id == iid))
                     .and_then(|i| i.quality_for(version));
 
-                let mut note = if mark_missing && ach_unlocked {
-                    format!(
-                        "奖励成就已解锁，但{}仍缺【{}】困难通关标记（全成就优先仍推荐补标记）",
-                        char_name(mr.character_id),
-                        mr.mark_kind.display_zh()
-                    )
-                } else {
-                    format!(
-                        "{} -> {}（奖励：{}）",
-                        char_name(mr.character_id),
-                        mr.mark_kind.display_zh(),
-                        mr.reward_name_zh
-                    )
-                };
+                let mut note = format!(
+                    "{} -> {}（奖励：{}）",
+                    char_name(mr.character_id),
+                    mr.mark_kind.display_zh(),
+                    mr.reward_name_zh
+                );
                 if mr.mark_kind == MarkKind::AllHard {
                     note.push_str("（汇总目标，需多局完成全部困难标记）");
                 }
@@ -648,7 +653,7 @@ fn build_recommendations(
 
                 recs.push(RunRecommendation {
                     strategy,
-                    priority_score: if mark_missing && !ach_unlocked { 95 } else { 70 },
+                    priority_score: if mr.mark_kind == MarkKind::AllHard { 80 } else { 95 },
                     title: format!("{} · {}", char_name(mr.character_id), mr.mark_kind.display_zh()),
                     character_id: Some(mr.character_id),
                     character_name_zh: char_name(mr.character_id),
@@ -660,11 +665,7 @@ fn build_recommendations(
                         reward_character_id: None,
                         reward_name_zh: mr.reward_name_zh.clone(),
                         reward_quality,
-                        kind_label_zh: if ach_unlocked {
-                            "补标记（奖励已解锁）".into()
-                        } else {
-                            "未解锁成就/标记".into()
-                        },
+                        kind_label_zh: "未解锁成就/标记".into(),
                     }],
                     conditions,
                     rationale: note,
@@ -698,9 +699,8 @@ fn recommend_by_item_quality(
         };
         // 关键规则：
         // 1. 排除待核实道具
-        // 2. 道具推荐只关注“道具本身尚未解锁”的奖励！
-        //    例如：已解锁错误王冠但缺少里以撒祸兽标记时，道具推荐跳过这件奖励。
-        if item.state != ItemState::Locked {
+        // 2. 道具推荐只关注“既未解锁也未收集拥有”的未解锁项！
+        if item.state != ItemState::Locked || item.collected {
             continue;
         }
         let Some(q) = item.quality else {
@@ -830,11 +830,12 @@ mod tests {
     }
 
     #[test]
-    fn glitched_crown_unlocked_without_beast_mark_only_recommended_in_all_achievements() {
+    fn unlocked_or_collected_items_are_excluded_from_all_next_run_recommendations() {
         let catalog = load_embedded_catalog().unwrap();
         let mut spec = SyntheticSaveSpec::default();
-        // 已解锁错误王冠成就 491，但刻意不设置里以撒(17)的祸兽标记！
+        // 已解锁错误王冠成就 491，且已收集 C562 谷底石（即使成就未解锁）
         spec.unlocked_achievements = vec![491];
+        spec.collected_items = vec![562];
         let bytes = build_synthetic_save(&spec);
         let save = parse_save_bytes(&bytes, SaveSource::ExternalImported, &spec.layout).unwrap();
 
@@ -842,18 +843,28 @@ mod tests {
         let gc = report.items.iter().find(|i| i.id == 689).unwrap();
         assert_eq!(gc.state, ItemState::UnlockedUncollected);
 
-        let q4_recs = &report.recommendations[&RouteStrategy::Quality4First];
-        assert!(
-            !q4_recs.iter().any(|r| r.targets.iter().any(|t| t.reward_item_id == Some(689))),
-            "道具推荐必须跳过已解锁的错误王冠"
-        );
-
-        let all_recs = &report.recommendations[&RouteStrategy::AllAchievementsFirst];
-        assert!(
-            all_recs.iter().any(|r| r.character_id == Some(17)
-                && r.targets.iter().any(|t| t.mark_kind == Some(MarkKind::Beast))),
-            "全成就推荐必须仍提示里以撒补祸兽标记"
-        );
+        for strategy in [
+            RouteStrategy::Quality4First,
+            RouteStrategy::Quality3PlusFirst,
+            RouteStrategy::MultiTargetSingleRun,
+            RouteStrategy::AllAchievementsFirst,
+        ] {
+            let recs = &report.recommendations[&strategy];
+            assert!(
+                !recs
+                    .iter()
+                    .any(|r| r.targets.iter().any(|t| t.reward_item_id == Some(689))),
+                "策略 {:?} 必须跳过已解锁的错误王冠",
+                strategy
+            );
+            assert!(
+                !recs
+                    .iter()
+                    .any(|r| r.targets.iter().any(|t| t.reward_item_id == Some(562))),
+                "策略 {:?} 必须跳过已收集拥有的谷底石",
+                strategy
+            );
+        }
     }
 
     #[test]

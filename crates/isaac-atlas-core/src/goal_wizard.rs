@@ -545,15 +545,21 @@ pub fn search_goals(
         }
     };
 
-    // 1. 道具
+    // 1. 道具（无搜索词时仅列出未解锁且未收集的道具，避免已拥有道具占位）
     for it in &catalog.items {
+        let analyzed = report.and_then(|r| r.items.iter().find(|a| a.id == it.id));
+        let is_locked = analyzed
+            .map(|a| a.state == ItemState::Locked && !a.collected)
+            .unwrap_or(!it.default_unlocked);
+        if q.is_empty() && !is_locked {
+            continue;
+        }
         let extra = format!("c{} {} {}", it.id, it.effect_zh, it.unlock_method_zh);
         let mut sc = score_text(&it.name_zh, &it.name_en, &extra);
         if sc == 0 {
             continue;
         }
-        let analyzed = report.and_then(|r| r.items.iter().find(|a| a.id == it.id));
-        let done = analyzed.map(|a| a.collected).unwrap_or(false);
+        let done = analyzed.map(|a| a.collected || a.state != ItemState::Locked).unwrap_or(it.default_unlocked);
         if !done {
             sc += 12;
         }
@@ -570,17 +576,20 @@ pub fn search_goals(
         });
     }
 
-    // 2. 需解锁掉落物（饰品/胶囊/塔罗牌/符文/魂石/特殊掉落物）
+    // 2. 需解锁掉落物（无搜索词时仅列出未解锁项）
     for unl in &catalog.unlockables {
+        let done = unl
+            .achievement_id
+            .map(|aid| is_ach_unlocked(report, aid))
+            .unwrap_or(unl.default_unlocked);
+        if q.is_empty() && done {
+            continue;
+        }
         let extra = format!("{} {} {} {}", unl.id, unl.category.display_zh(), unl.effect_zh, unl.unlock_method_zh);
         let mut sc = score_text(&unl.name_zh, &unl.name_en, &extra);
         if sc == 0 {
             continue;
         }
-        let done = unl
-            .achievement_id
-            .map(|aid| is_ach_unlocked(report, aid))
-            .unwrap_or(unl.default_unlocked);
         if !done {
             sc += 10;
         }
@@ -594,16 +603,19 @@ pub fn search_goals(
         });
     }
 
-    // 3. 角色
+    // 3. 角色（无搜索词时仅列出未解锁角色）
     for ch in &catalog.characters {
-        let sc = score_text(&ch.name_zh, &ch.name_en, &ch.unlock_method_zh);
-        if sc == 0 {
-            continue;
-        }
         let done = ch
             .unlock_achievement_id
             .map(|aid| is_ach_unlocked(report, aid))
             .unwrap_or(true);
+        if q.is_empty() && done {
+            continue;
+        }
+        let sc = score_text(&ch.name_zh, &ch.name_en, &ch.unlock_method_zh);
+        if sc == 0 {
+            continue;
+        }
         hits.push(GoalSearchHit {
             goal: GoalRef::Character(ch.id),
             title_zh: ch.name_zh.clone(),
@@ -614,14 +626,17 @@ pub fn search_goals(
         });
     }
 
-    // 4. 挑战
+    // 4. 挑战（无搜索词时仅列出未完成挑战）
     for chal in CHALLENGES {
+        let done = is_challenge_done(report, chal.id);
+        if q.is_empty() && done {
+            continue;
+        }
         let extra = format!("#{} {} {}", chal.id, chal.goal_boss_zh, chal.reward_zh);
         let sc = score_text(chal.name_zh, chal.name_en, &extra);
         if sc == 0 {
             continue;
         }
-        let done = is_challenge_done(report, chal.id);
         hits.push(GoalSearchHit {
             goal: GoalRef::Challenge(chal.id),
             title_zh: format!("挑战 #{} {}", chal.id, chal.name_zh),

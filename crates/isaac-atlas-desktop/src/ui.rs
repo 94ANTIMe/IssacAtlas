@@ -6808,9 +6808,9 @@ impl AtlasApp {
             .items_center()
             .gap(px(8.))
             .children([
-                ("07.1", PlannerViewMode::Routes, "任务简报与路线决策".to_string()),
+                ("06.1", PlannerViewMode::Routes, "任务简报与路线决策".to_string()),
                 (
-                    "07.2",
+                    "06.2",
                     PlannerViewMode::GoalWizard,
                     if pinned_n > 0 {
                         format!("目标反查与前置链 · 已钉选 {pinned_n}")
@@ -6878,11 +6878,11 @@ impl AtlasApp {
             .unwrap_or_default();
 
         let desc = match active {
-            RouteStrategy::Quality4First => "优先解锁尚未获得的品质 4 强力道具；若奖励道具已解锁但缺通关标记，本策略自动跳过。",
-            RouteStrategy::Quality3PlusFirst => "覆盖品质 3 与品质 4 的确定未解锁道具，跳过已解锁项与待核实项。",
+            RouteStrategy::Quality4First => "优先解锁尚未获得且未收集的品质 4 强力道具；已解锁或已拥有的道具自动过滤。",
+            RouteStrategy::Quality3PlusFirst => "覆盖品质 3 与品质 4 的未解锁道具，自动跳过已解锁、已收集与待核实项。",
             RouteStrategy::CharacterUnlockFirst => "优先补齐尚未解锁的表角色与堕化角色（回溯家层红色贮藏室）。",
-            RouteStrategy::MultiTargetSingleRun => "仅组合路线兼容的目标为一局（不会混搭母亲/祸兽/贪婪），并标出限时与随机入口条件。",
-            RouteStrategy::AllAchievementsFirst => "以真全成就为目标：即使奖励成就已解锁（如错误王冠），只要对应通关标记缺失仍会提示补标记。",
+            RouteStrategy::MultiTargetSingleRun => "仅组合路线兼容的未解锁目标为一局（自动排除已解锁/已拥有道具，不混搭母亲/祸兽/贪婪）。",
+            RouteStrategy::AllAchievementsFirst => "以真全成就为目标，仅展示尚未解锁的成就与道具（已解锁或已拥有的项目自动过滤）。",
         };
 
         use crate::views::pages::{mono, pane_title, stack};

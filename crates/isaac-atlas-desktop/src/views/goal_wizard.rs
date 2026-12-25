@@ -211,15 +211,31 @@ impl AtlasApp {
             .filter_map(|g| resolve_goal_chain(g, report, catalog))
             .collect();
 
-        // 常用高价值反查快捷入口
-        let quick_presets: [(&str, GoalRef); 6] = [
+        // 常用高价值反查快捷入口（已加载存档时自动过滤已解锁/已拥有项）
+        let quick_presets: Vec<(&str, GoalRef)> = [
             ("神性 (C331)", GoalRef::Item(331)),
             ("错误王冠 (C689)", GoalRef::Item(689)),
             ("死亡证明 (C628)", GoalRef::Item(628)),
             ("堕化以撒", GoalRef::Character(17)),
             ("堕化游魂", GoalRef::Character(27)),
             ("金胶囊", GoalRef::Unlockable("U603".into())),
-        ];
+        ]
+        .into_iter()
+        .filter(|(_, gref)| {
+            let Some(rep) = report else { return true };
+            match gref {
+                GoalRef::Item(iid) => rep
+                    .items
+                    .iter()
+                    .find(|i| i.id == *iid)
+                    .map(|i| i.state == isaac_atlas_core::ItemState::Locked && !i.collected)
+                    .unwrap_or(true),
+                _ => resolve_goal_chain(gref, Some(rep), catalog)
+                    .map(|pl| !pl.is_fully_done)
+                    .unwrap_or(true),
+            }
+        })
+        .collect();
 
         let mod_installed = self.state.mod_env.mod_installed;
 

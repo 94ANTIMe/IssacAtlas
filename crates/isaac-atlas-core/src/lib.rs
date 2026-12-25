@@ -73,7 +73,7 @@ pub use run_history::{
     format_unix_yyyy_mm_dd_hh_mm, is_major_mark_boss, load_run_history, merge_run_records,
     parse_lua_mod_save_payload, parse_lua_run_json, save_run_history, summarize_run_history,
     RunBossKill, RunFloorVisit, RunHistoryStore, RunHistorySummary, RunItemEntry, RunOutcome,
-    RunRecord, RunStatsSnapshot, RunTrinketEntry, MAX_RUN_HISTORY_RECORDS,
+    RunPlayerSnapshot, RunRecord, RunStatsSnapshot, RunTrinketEntry, MAX_RUN_HISTORY_RECORDS,
 };
 pub use save_diff::{
     append_timeline_entry, compare_reports, diff_snapshots, load_timeline, CharacterCompareRow,
