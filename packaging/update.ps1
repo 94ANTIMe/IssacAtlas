@@ -1467,7 +1467,12 @@ function Run-AppCheck {
     $defaultRawManifest = "https://raw.githubusercontent.com/94ANTIMe/IssacAtlas/main/update_manifest.json"
     $defaultGitCodeManifest = "https://raw.gitcode.com/ANTIMelody/IssacAtlas/raw/main/update_manifest.json"
 
-    if (-not [string]::IsNullOrWhiteSpace($ManifestUrl)) {
+    $isDefaultUrl = [string]::IsNullOrWhiteSpace($ManifestUrl) -or
+        ($ManifestUrl.Trim() -ieq $defaultReleaseApi) -or
+        ($ManifestUrl.Trim() -ieq $defaultRawManifest) -or
+        ($ManifestUrl.Trim() -ieq $defaultGitCodeManifest)
+
+    if (-not $isDefaultUrl) {
         $targetUrl = $ManifestUrl.Trim()
         if ($targetUrl -match '^https?://') {
             $raw = Invoke-SafeWebText -Url $targetUrl
