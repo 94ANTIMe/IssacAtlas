@@ -424,12 +424,61 @@ pub fn boss_name_zh(entity_type: u32, variant: u32) -> &'static str {
 // Lua Mod JSON 摄取与数据富化（兼容 save*.dat 与 log.txt 单行 payload）
 // ============================================================================
 
+/// 兼容 Lua 序列化空表为 `{}`（而非 `[]`）的通用数组反序列化器。
+fn deserialize_lua_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Ok(parsed) = serde_json::from_value::<T>(item) {
+                    out.push(parsed);
+                }
+            }
+            Ok(out)
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                Ok(Vec::new())
+            } else {
+                // 兼容 Lua 稀疏数字键表（如 {"1": ..., "2": ...}）
+                let mut pairs: Vec<(usize, Value)> = map
+                    .into_iter()
+                    .filter_map(|(k, v)| k.parse::<usize>().ok().map(|idx| (idx, v)))
+                    .collect();
+                pairs.sort_by_key(|(idx, _)| *idx);
+                let mut out = Vec::with_capacity(pairs.len());
+                for (_, item) in pairs {
+                    if let Ok(parsed) = serde_json::from_value::<T>(item) {
+                        out.push(parsed);
+                    }
+                }
+                Ok(out)
+            }
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn is_phantom_empty_run(r: &RunRecord) -> bool {
+    r.run_id == "mod__0_0_0_0_0"
+        || (r.seed.trim().is_empty()
+            && r.duration_secs == 0
+            && r.items.is_empty()
+            && r.floors.is_empty())
+}
+
 #[derive(Debug, Deserialize)]
 struct RawLuaSaveFile {
     #[serde(default)]
     #[allow(dead_code)]
     version: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lua_vec")]
     runs: Vec<RawLuaRun>,
 }
 
@@ -459,11 +508,15 @@ struct RawLuaRun {
     duration_frames: Option<u32>,
     frame_count: Option<u64>,
     stats: Option<RunStatsSnapshot>,
+    #[serde(default, deserialize_with = "deserialize_lua_vec")]
     items: Vec<RawLuaItemInput>,
+    #[serde(default, deserialize_with = "deserialize_lua_vec")]
     trinkets: Vec<RawLuaTrinketInput>,
-    #[serde(alias = "cards", alias = "pills")]
+    #[serde(default, alias = "cards", alias = "pills", deserialize_with = "deserialize_lua_vec")]
     pockets: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_lua_vec")]
     floors: Vec<RawLuaFloor>,
+    #[serde(default, deserialize_with = "deserialize_lua_vec")]
     bosses: Vec<RawLuaBoss>,
     notes: Option<String>,
 }
@@ -524,6 +577,7 @@ struct RawLuaFloor {
     curse_zh: Option<String>,
     #[serde(alias = "time", alias = "elapsed_secs")]
     entered_secs: u32,
+    #[serde(default, deserialize_with = "deserialize_lua_vec")]
     bosses: Vec<RawLuaBoss>,
 }
 
@@ -986,14 +1040,15 @@ pub fn parse_lua_mod_save_payload(
 
     let index = EnrichmentIndex::new(catalog, analysis);
 
-    if let Ok(save_file) = serde_json::from_str::<RawLuaSaveFile>(trimmed) {
-        if !save_file.runs.is_empty() || trimmed.contains("\"runs\"") {
-            return Ok(save_file
-                .runs
-                .into_iter()
-                .map(|r| index.enrich_run(r, "lua_mod"))
-                .collect());
-        }
+    if trimmed.starts_with('{') && (trimmed.contains("\"runs\"") || trimmed.contains("\"config\"")) {
+        let save_file: RawLuaSaveFile = serde_json::from_str(trimmed)
+            .map_err(|e| format!("解析 Mod save*.dat 战绩文件失败：{e}"))?;
+        return Ok(save_file
+            .runs
+            .into_iter()
+            .map(|r| index.enrich_run(r, "lua_mod"))
+            .filter(|r| !is_phantom_empty_run(r))
+            .collect());
     }
 
     if trimmed.starts_with('[') {
@@ -1002,12 +1057,17 @@ pub fn parse_lua_mod_save_payload(
         return Ok(raw_list
             .into_iter()
             .map(|r| index.enrich_run(r, "lua_mod"))
+            .filter(|r| !is_phantom_empty_run(r))
             .collect());
     }
 
     let raw_single: RawLuaRun =
         serde_json::from_str(trimmed).map_err(|e| format!("解析单局战绩 JSON 失败：{e}"))?;
-    Ok(vec![index.enrich_run(raw_single, "lua_mod")])
+    let enriched = index.enrich_run(raw_single, "lua_mod");
+    if is_phantom_empty_run(&enriched) {
+        return Ok(Vec::new());
+    }
+    Ok(vec![enriched])
 }
 
 /// 解析单条 Lua 战绩 JSON（例如来自 `log.txt` 的 `ISAAC_ATLAS_RUN:{...}` 行）。
@@ -1030,12 +1090,14 @@ pub fn parse_lua_run_json(
 // 持久化存储、去重合并与汇总统计
 // ============================================================================
 
-/// 从磁盘加载历史战绩列表（文件不存在或内容损坏时返回空列表）。
+/// 从磁盘加载历史战绩列表（文件不存在或内容损坏时返回空列表；自动清理旧版误解析产生的空占位记录）。
 pub fn load_run_history(path: &Path) -> Vec<RunRecord> {
-    fs::read_to_string(path)
+    let mut list: Vec<RunRecord> = fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<RunRecord>>(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    list.retain(|r| !is_phantom_empty_run(r));
+    list
 }
 
 /// 原子保存历史战绩列表（先写同目录临时文件并刷新，再原子重命名覆盖目标文件）。
@@ -1388,6 +1450,35 @@ mod tests {
             }
         );
         assert_eq!(run_a.floors[0].floor_name_zh, "家");
+
+        // 真实 Lua Mod save1.dat 回归测试：空表序列化为 `{}`（如 pockets:{}, bosses:{}），雅各与以扫 player_type=19
+        let lua_empty_obj_save = r#"{
+            "version": 1,
+            "config": {"record_runs": true},
+            "runs": [
+                {
+                    "seed": "SEED 1234",
+                    "player_type": 19,
+                    "difficulty": 0,
+                    "outcome": "victory",
+                    "ending": "412.0",
+                    "duration_secs": 3637,
+                    "frame_count": 110446,
+                    "items": [{"id": 580, "floor_name": "The Void", "elapsed_secs": 3000}],
+                    "trinkets": {},
+                    "pockets": {},
+                    "floors": [{"stage": 1, "stage_type": 2, "floor_name": "Burning Basement I", "curses": 32, "entered_secs": 0, "bosses": {}}]
+                }
+            ]
+        }"#;
+        let parsed_runs = parse_lua_mod_save_payload(lua_empty_obj_save, &catalog, None).unwrap();
+        assert_eq!(parsed_runs.len(), 1);
+        assert_eq!(parsed_runs[0].seed, "SEED 1234");
+        assert_eq!(parsed_runs[0].character_name_zh, "雅各和以扫");
+        assert_eq!(parsed_runs[0].items.len(), 1);
+        assert!(parsed_runs[0].pockets.is_empty());
+        assert!(parsed_runs[0].trinkets.is_empty());
+        assert_eq!(parsed_runs[0].floors.len(), 1);
     }
 
     #[test]

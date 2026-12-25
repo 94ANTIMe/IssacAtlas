@@ -228,7 +228,8 @@ impl AtlasApp {
     ) {
         self.studio.tool = tool_id;
         self.state.selected_item_id = None;
-        self.state.active_tab = ActiveTab::Lab;
+        self.state.active_tab = ActiveTab::Items;
+        self.state.items_view_mode = crate::app_state::ItemsViewMode::Lab;
         self.lab_input.update(cx, |v, c| v.set_value(args, w, c));
         self.run_calc(cx);
     }
@@ -821,7 +822,7 @@ impl AtlasApp {
         }));
 
         let mut main = panel(p)
-            .child(section_marker(p, "04", "道具实验室", Some("12 TOOLS // 4 INSTRUMENTS".into())))
+            .child(section_marker(p, "02.6", "道具实验室", Some("12 TOOLS // 4 INSTRUMENTS".into())))
             .child(tool_groups)
             .child(
                 div()

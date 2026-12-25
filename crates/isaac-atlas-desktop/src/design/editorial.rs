@@ -490,18 +490,36 @@ pub fn probability_ring_gauge(
 // 语义化富文本分层引擎（颜色 / 字号 / 字重 / 标红 / 标绿 差异化）
 // ============================================================================
 
+/// 判断一条效果/规则语义是否属于「削弱敌人」或「降低自身受到的伤害」（属于玩家正向增益，不应标红）。
+fn is_defensive_or_enemy_debuff(t: &str) -> bool {
+    let weakens_enemy = (t.contains("敌人") || t.contains("怪物") || t.contains("首领"))
+        && (t.contains("减速") || t.contains("降至") || t.contains("降低") || t.contains("减少") || t.contains("变慢"));
+    let reduces_incoming_dmg = t.contains("降低为半心")
+        || t.contains("降为半心")
+        || t.contains("大多数伤害降低")
+        || (t.contains("受到的伤害") && (t.contains("降低") || t.contains("减少") || t.contains("降至") || t.contains("减半")));
+    weakens_enemy || reduces_incoming_dmg
+}
+
 /// 判断一条效果/规则语义是否包含负面惩罚、削弱、互斥或冲突代价。
 pub fn is_negative_clause(s: &str) -> bool {
     let t = s.trim();
+    if is_defensive_or_enemy_debuff(t) {
+        return false;
+    }
     t.contains('↓')
         || t.contains("降低")
+        || t.contains("降至")
+        || t.contains("降为")
         || t.contains("减少")
         || t.contains("扣除")
+        || t.contains("失去")
         || t.contains("自伤")
         || t.contains("变慢")
         || t.contains("互斥")
         || t.contains("不叠加")
         || t.contains("冲突")
+        || t.contains("覆盖")
         || t.contains("失效")
         || t.contains("无效")
         || t.contains("清零")
@@ -516,15 +534,18 @@ pub fn is_negative_clause(s: &str) -> bool {
         || t.contains("减半")
 }
 
-/// 判断一条效果/规则语义是否属于核心正向增益或高收益亮点。
+/// 判断一条效果/规则语义是否属于核心正向增益或高收益防御/恢复亮点。
 pub fn is_positive_clause(s: &str) -> bool {
     let t = s.trim();
     !is_negative_clause(t)
-        && (t.contains('↑')
+        && (is_defensive_or_enemy_debuff(t)
+            || t.contains('↑')
             || t.contains('+')
             || t.contains("免疫")
             || t.contains("飞行")
             || t.contains("护盾")
+            || t.contains("阻挡")
+            || t.contains("治疗")
             || t.contains("穿透")
             || t.contains("追踪")
             || t.contains("满血")
@@ -537,7 +558,73 @@ pub fn is_positive_clause(s: &str) -> bool {
             || t.contains("收益更高"))
 }
 
-/// 百科道具效果富文本块：区分正向增益（绿标加粗）、负面代价（红字红底高亮）与机制说明。
+/// 判断一条效果语义是否属于核心武器形态变化、高倍率伤害或主动核心机制（应以醒目主色/蓝金高亮）。
+pub fn is_core_mechanic_clause(s: &str) -> bool {
+    let t = s.trim();
+    !is_negative_clause(t)
+        && (t.contains("激光")
+            || t.contains("菜刀")
+            || t.contains("炸弹")
+            || t.contains("导弹")
+            || t.contains("同时发射")
+            || t.contains("双发")
+            || t.contains("三发")
+            || t.contains("四发")
+            || t.contains("角色伤害")
+            || t.contains("上限")
+            || t.contains("蓄力")
+            || t.contains("取代")
+            || t.contains("改为")
+            || t.contains("瞄准")
+            || t.contains("十字准星")
+            || t.contains("重置")
+            || t.contains("召唤")
+            || t.contains("生成")
+            || t.contains("传送")
+            || t.contains("无敌")
+            || t.contains("变身")
+            || t.contains("分裂")
+            || t.contains("反弹")
+            || t.contains("电弧")
+            || t.contains("燃烧")
+            || t.contains("中毒")
+            || t.contains("流血")
+            || t.contains("魅惑")
+            || t.contains("减速")
+            || t.contains("冻结")
+            || t.contains("石化")
+            || t.contains("额外")
+            || t.contains("黑心")
+            || t.contains("魂心")
+            || t.contains("红心")
+            || t.contains("宝箱")
+            || t.contains("天使")
+            || t.contains("恶魔")
+            || t.contains("x")
+            || t.contains('×')
+            || t.contains('%'))
+}
+
+/// 将组合长句按「 伤害 」拆成独立高亮子句（如「泪弹由激光取代 伤害 在0.63秒内造成9x角色伤害」）。
+fn split_effect_clauses(clean: &str) -> Vec<String> {
+    if let Some(pos) = clean.find(" 伤害 ") {
+        let left = clean[..pos].trim();
+        let right = clean[pos + " 伤害 ".len()..].trim();
+        let mut out = Vec::new();
+        if !left.is_empty() {
+            out.push(left.to_string());
+        }
+        if !right.is_empty() {
+            out.push(format!("伤害 · {right}"));
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    vec![clean.to_string()]
+}
+
+/// 百科道具效果富文本块：区分正向增益（绿）、核心机制/倍率（橙/蓝高亮）、负面代价（红字红底高亮）与次要说明。
 pub fn semantic_effect_block(p: Palette, effect_zh: &str, skip_type_line: bool) -> Div {
     let et = EditorialTokens::from_palette(p);
     let mut wrap = div().w_full().flex().flex_col().gap(px(5.));
@@ -567,112 +654,147 @@ pub fn semantic_effect_block(p: Palette, effect_zh: &str, skip_type_line: bool) 
             continue;
         }
 
-        if is_negative_clause(clean) {
-            // 负面减益 / 惩罚条款：醒目标红 + 柔红底条，一眼识别代价
-            let body = clean.trim_start_matches('↓').trim();
-            wrap = wrap.child(
-                div()
-                    .w_full()
-                    .px(px(8.))
-                    .py(px(4.))
-                    .rounded(px(7.))
-                    .bg(p.danger_soft)
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_color(p.danger)
-                            .flex_shrink_0()
-                            .child("↓"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.danger)
-                            .line_height(relative(1.4))
-                            .child(body.to_string()),
-                    ),
-            );
-        } else if is_positive_clause(clean) {
-            // 正向数值/能力增益：翠绿指示 + 加粗深墨重点字
-            let body = clean.trim_start_matches('↑').trim();
-            let is_stat_line = clean.starts_with('↑')
-                || body.contains('+')
-                || body.contains('x')
-                || body.contains('×');
-            wrap = wrap.child(
-                div()
-                    .w_full()
-                    .px(px(8.))
-                    .py(px(if is_stat_line { 4. } else { 2. }))
-                    .rounded(px(7.))
-                    .when(is_stat_line, |el| el.bg(p.success_soft))
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_color(p.success)
-                            .flex_shrink_0()
-                            .child(if clean.starts_with('↑') { "↑" } else { "+" }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(13.))
-                            .font_weight(if is_stat_line {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::SEMIBOLD
-                            })
-                            .text_color(if is_stat_line { p.success } else { p.text })
-                            .line_height(relative(1.42))
-                            .child(body.to_string()),
-                    ),
-            );
-        } else {
-            // 普通机制与触发描述：清晰正文 + 主题色圆点引导
-            wrap = wrap.child(
-                div()
-                    .w_full()
-                    .px(px(4.))
-                    .py(px(2.))
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(7.))
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .size(px(5.))
-                            .rounded(px(999.))
-                            .flex_shrink_0()
-                            .bg(et.accent_primary),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text)
-                            .line_height(relative(1.48))
-                            .child(clean.to_string()),
-                    ),
-            );
+        for sub in split_effect_clauses(clean) {
+            let clause = sub.as_str();
+            if is_negative_clause(clause) {
+                // 1. 负面减益 / 惩罚 / 伤害降低条款：醒目标红 + 柔红底条
+                let body = clause.trim_start_matches('↓').trim();
+                wrap = wrap.child(
+                    div()
+                        .w_full()
+                        .px(px(9.))
+                        .py(px(4.5))
+                        .rounded(px(8.))
+                        .bg(p.danger_soft)
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(p.danger)
+                                .flex_shrink_0()
+                                .child("↓"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.danger)
+                                .line_height(relative(1.42))
+                                .child(body.to_string()),
+                        ),
+                );
+            } else if is_positive_clause(clause) {
+                // 2. 正向属性 / 防御 / 恢复增益：翠绿指示 + 加粗绿字柔底
+                let body = clause.trim_start_matches('↑').trim();
+                wrap = wrap.child(
+                    div()
+                        .w_full()
+                        .px(px(9.))
+                        .py(px(4.5))
+                        .rounded(px(8.))
+                        .bg(p.success_soft)
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(p.success)
+                                .flex_shrink_0()
+                                .child(if clause.starts_with('↑') { "↑" } else { "+" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.success)
+                                .line_height(relative(1.42))
+                                .child(body.to_string()),
+                        ),
+                );
+            } else if is_core_mechanic_clause(clause) {
+                // 3. 核心攻击形态 / 高倍率伤害 / 主动核心机制：主橙或阿特拉斯蓝高亮条
+                let is_dmg_mult = clause.contains("伤害")
+                    || clause.contains("上限")
+                    || clause.contains("激光")
+                    || clause.contains("菜刀")
+                    || clause.contains("炸弹")
+                    || clause.contains("导弹");
+                let fg = if is_dmg_mult { et.accent_primary } else { p.info };
+                let bg = if is_dmg_mult { p.accent_soft } else { p.info_soft };
+                wrap = wrap.child(
+                    div()
+                        .w_full()
+                        .px(px(9.))
+                        .py(px(4.5))
+                        .rounded(px(8.))
+                        .bg(bg)
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(fg)
+                                .flex_shrink_0()
+                                .child("★"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(fg)
+                                .line_height(relative(1.44))
+                                .child(clause.to_string()),
+                        ),
+                );
+            } else {
+                // 4. 次要补充说明：清晰正文字重 + 细圆点引导
+                wrap = wrap.child(
+                    div()
+                        .w_full()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .mt(px(6.))
+                                .size(px(5.))
+                                .rounded(px(999.))
+                                .flex_shrink_0()
+                                .bg(p.text_muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .line_height(relative(1.48))
+                                .child(clause.to_string()),
+                        ),
+                );
+            }
         }
     }
 
@@ -741,8 +863,9 @@ pub fn semantic_mechanics_callout(p: Palette, note_zh: &str) -> Div {
         .child(sentences)
 }
 
-/// 百科索引列表单行语义摘要（严格单行无换行，杜绝行间文字重叠，↑绿 ↓红 差异化）。
+/// 百科索引列表单行语义摘要（严格单行无换行，杜绝行间文字重叠，↑绿 / ★核心橙蓝 / ↓红 全重点高亮）。
 pub fn semantic_inline_effect_row(p: Palette, effect_zh: &str) -> Div {
+    let et = EditorialTokens::from_palette(p);
     let mut row_el = div()
         .flex_1()
         .min_w_0()
@@ -762,33 +885,51 @@ pub fn semantic_inline_effect_row(p: Palette, effect_zh: &str) -> Div {
         if clean.is_empty() {
             continue;
         }
+        for sub in split_effect_clauses(clean) {
+            if shown >= 3 {
+                break;
+            }
+            let clause = sub.as_str();
+            let clipped: String = if clause.chars().count() > 26 {
+                format!("{}…", clause.chars().take(25).collect::<String>())
+            } else {
+                clause.to_string()
+            };
+            let (fg, bg_opt, weight) = if is_negative_clause(clause) {
+                (p.danger, Some(p.danger_soft), FontWeight::BOLD)
+            } else if is_positive_clause(clause) {
+                (p.success, Some(p.success_soft), FontWeight::BOLD)
+            } else if is_core_mechanic_clause(clause) {
+                let is_dmg_mult = clause.contains("伤害")
+                    || clause.contains("上限")
+                    || clause.contains("激光")
+                    || clause.contains("菜刀")
+                    || clause.contains("炸弹")
+                    || clause.contains("导弹");
+                if is_dmg_mult {
+                    (et.accent_primary, Some(p.accent_soft), FontWeight::BOLD)
+                } else {
+                    (p.info, Some(p.info_soft), FontWeight::BOLD)
+                }
+            } else {
+                (p.text_secondary, None, FontWeight::MEDIUM)
+            };
+            let mut chip = div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(11.5))
+                .font_weight(weight)
+                .text_color(fg)
+                .child(clipped);
+            if let Some(bg) = bg_opt {
+                chip = chip.px(px(6.5)).py(px(2.)).rounded(px(6.)).bg(bg);
+            }
+            row_el = row_el.child(chip);
+            shown += 1;
+        }
         if shown >= 3 {
             break;
         }
-        let clipped: String = if clean.chars().count() > 24 {
-            format!("{}…", clean.chars().take(23).collect::<String>())
-        } else {
-            clean.to_string()
-        };
-        let (fg, bg_opt, weight) = if is_negative_clause(clean) {
-            (p.danger, Some(p.danger_soft), FontWeight::BOLD)
-        } else if is_positive_clause(clean) {
-            (p.success, Some(p.success_soft), FontWeight::SEMIBOLD)
-        } else {
-            (p.text_secondary, None, FontWeight::NORMAL)
-        };
-        let mut chip = div()
-            .flex_shrink_0()
-            .whitespace_nowrap()
-            .text_size(px(11.5))
-            .font_weight(weight)
-            .text_color(fg)
-            .child(clipped);
-        if let Some(bg) = bg_opt {
-            chip = chip.px(px(6.)).py(px(1.5)).rounded(px(5.)).bg(bg);
-        }
-        row_el = row_el.child(chip);
-        shown += 1;
     }
 
     row_el

@@ -9,7 +9,7 @@ local mod = RegisterMod("IsaacAtlas Native HUD", 1)
 local game = Game()
 local itemConfig = Isaac.GetItemConfig()
 
-local MOD_VERSION = "0.5.0"
+local MOD_VERSION = "0.5.1"
 local MAX_SAVED_RUNS = 15
 
 --------------------------------------------------------------------------------
@@ -35,7 +35,16 @@ local function is_array(t)
     return count == n
 end
 
-function json.encode(val)
+local ARRAY_KEYS = {
+    runs = true,
+    items = true,
+    trinkets = true,
+    pockets = true,
+    floors = true,
+    bosses = true,
+}
+
+local function encode_val(val, force_array)
     local tv = type(val)
     if tv == "nil" then return "null"
     elseif tv == "boolean" then return val and "true" or "false"
@@ -47,21 +56,26 @@ function json.encode(val)
         return string.format("%.3f", val):gsub("0+$", ""):gsub("%.$", "")
     elseif tv == "string" then return escape_str(val)
     elseif tv == "table" then
-        if is_array(val) then
+        if is_array(val) or (force_array and next(val) == nil) then
             local parts = {}
-            for i = 1, #val do parts[i] = json.encode(val[i]) end
+            for i = 1, #val do parts[i] = encode_val(val[i], false) end
             return "[" .. table.concat(parts, ",") .. "]"
         else
             local parts = {}
             for k, v in pairs(val) do
                 if type(k) == "string" or type(k) == "number" then
-                    parts[#parts + 1] = escape_str(tostring(k)) .. ":" .. json.encode(v)
+                    local ks = tostring(k)
+                    parts[#parts + 1] = escape_str(ks) .. ":" .. encode_val(v, ARRAY_KEYS[ks] == true)
                 end
             end
             return "{" .. table.concat(parts, ",") .. "}"
         end
     end
     return "null"
+end
+
+function json.encode(val)
+    return encode_val(val, false)
 end
 
 local function json_decode_internal(str)
@@ -568,14 +582,20 @@ local function reset_active_run()
     invalidate_hud_cache()
 end
 
-local function capture_final_items_if_missed(player)
-    -- 仅在局末结算这一瞬间执行一次补漏扫描（完全不影响局内帧率！）
-    if not activeRun or not player then return end
+local function capture_final_items_if_missed()
+    -- 仅在局末结算这一瞬间执行一次补漏扫描，覆盖全部角色（含雅各与以扫的副角色红钥匙等道具）
+    if not activeRun then return end
+    local num_players = game:GetNumPlayers() or 1
     local max_id = itemConfig:GetCollectibles().Size - 1
     if max_id < 732 then max_id = 732 end
-    for id = 1, max_id do
-        if not activeRun.seen_items[id] and player:HasCollectible(id, true) then
-            record_collected_item(id, false)
+    for pi = 0, num_players - 1 do
+        local pl = Isaac.GetPlayer(pi)
+        if pl then
+            for id = 1, max_id do
+                if not activeRun.seen_items[id] and pl:HasCollectible(id, true) then
+                    record_collected_item(id, false)
+                end
+            end
         end
     end
 end
@@ -620,33 +640,47 @@ local function capture_stats_snapshot(player)
     }
 end
 
-local function capture_trinkets(player)
+local function capture_trinkets()
     local out = {}
-    for slot = 0, 1 do
-        local tid = player:GetTrinket(slot)
-        if tid and tid > 0 then
-            local golden = tid >= 32768
-            local base_id = golden and (tid - 32768) or tid
-            local cfg = itemConfig:GetTrinket(base_id)
-            out[#out + 1] = { id = base_id, name = cfg and cfg.Name or ("T" .. tostring(base_id)), golden = golden }
+    local seen = {}
+    local num_players = game:GetNumPlayers() or 1
+    for pi = 0, num_players - 1 do
+        local pl = Isaac.GetPlayer(pi)
+        if pl then
+            for slot = 0, 1 do
+                local tid = pl:GetTrinket(slot)
+                if tid and tid > 0 and not seen[tid] then
+                    seen[tid] = true
+                    local golden = tid >= 32768
+                    local base_id = golden and (tid - 32768) or tid
+                    local cfg = itemConfig:GetTrinket(base_id)
+                    out[#out + 1] = { id = base_id, name = cfg and cfg.Name or ("T" .. tostring(base_id)), golden = golden }
+                end
+            end
         end
     end
     return out
 end
 
-local function capture_pockets(player)
+local function capture_pockets()
     local out = {}
-    for slot = 0, 3 do
-        local ok_c, cid = pcall(function() return player:GetCard(slot) end)
-        if ok_c and cid and cid > 0 then
-            local cfg = itemConfig:GetCard(cid)
-            out[#out + 1] = cfg and cfg.Name or ("Card #" .. tostring(cid))
-        else
-            local ok_p, pcol = pcall(function() return player:GetPill(slot) end)
-            if ok_p and pcol and pcol > 0 then
-                local peff = game:GetItemPool():GetPillEffect(pcol, player)
-                local cfg = itemConfig:GetPillEffect(peff)
-                out[#out + 1] = cfg and cfg.Name or ("Pill #" .. tostring(peff))
+    local num_players = game:GetNumPlayers() or 1
+    for pi = 0, num_players - 1 do
+        local pl = Isaac.GetPlayer(pi)
+        if pl then
+            for slot = 0, 3 do
+                local ok_c, cid = pcall(function() return pl:GetCard(slot) end)
+                if ok_c and cid and cid > 0 then
+                    local cfg = itemConfig:GetCard(cid)
+                    out[#out + 1] = cfg and cfg.Name or ("Card #" .. tostring(cid))
+                else
+                    local ok_p, pcol = pcall(function() return pl:GetPill(slot) end)
+                    if ok_p and pcol and pcol > 0 then
+                        local peff = game:GetItemPool():GetPillEffect(pcol, pl)
+                        local cfg = itemConfig:GetPillEffect(peff)
+                        out[#out + 1] = cfg and cfg.Name or ("Pill #" .. tostring(peff))
+                    end
+                end
             end
         end
     end
@@ -662,7 +696,7 @@ local function finalize_and_record_run(outcome_kind)
     end
     local player = Isaac.GetPlayer(0)
     if not player then return end
-    capture_final_items_if_missed(player)
+    capture_final_items_if_missed()
 
     local payload = {
         seed = activeRun.seed,
@@ -675,8 +709,8 @@ local function finalize_and_record_run(outcome_kind)
         frame_count = game:GetFrameCount() or 0,
         stats = capture_stats_snapshot(player),
         items = activeRun.items,
-        trinkets = capture_trinkets(player),
-        pockets = capture_pockets(player),
+        trinkets = capture_trinkets(),
+        pockets = capture_pockets(),
         floors = activeRun.floors,
     }
     activeRun.recorded = true
@@ -713,11 +747,10 @@ mod:AddCallback(ModCallbacks.MC_POST_NEW_ROOM, function()
     if activeRun then activeRun.boss_seen_in_room = {} end
 end)
 
--- Repentance+ 原生增量拾取回调（0 轮询、0 732 循环！）
+-- Repentance+ 原生增量拾取回调（0 轮询、0 732 循环，覆盖主副角色如雅各与以扫！）
 if ModCallbacks.MC_POST_ADD_COLLECTIBLE then
     mod:AddCallback(ModCallbacks.MC_POST_ADD_COLLECTIBLE, function(_, collectibleType, charge, firstTime, slot, varData, player)
         if not activeRun then return end
-        if player and player.Index ~= Isaac.GetPlayer(0).Index then return end
         record_collected_item(collectibleType, true)
     end)
 end

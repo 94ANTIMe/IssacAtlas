@@ -76,7 +76,6 @@ impl NavLayout {
 pub enum ActiveTab {
     Overview,
     Items,
-    Lab,
     Characters,
     Achievements,
     Planner,
@@ -86,11 +85,10 @@ pub enum ActiveTab {
 }
 
 impl ActiveTab {
-    pub const ALL: [ActiveTab; 9] = [
+    pub const ALL: [ActiveTab; 8] = [
         ActiveTab::Overview,
         ActiveTab::Items,
         ActiveTab::Workshop,
-        ActiveTab::Lab,
         ActiveTab::Characters,
         ActiveTab::Achievements,
         ActiveTab::Planner,
@@ -102,7 +100,6 @@ impl ActiveTab {
         match self {
             ActiveTab::Overview => "总览",
             ActiveTab::Items => "百科全书",
-            ActiveTab::Lab => "道具实验室",
             ActiveTab::Characters => "角色标记",
             ActiveTab::Achievements => "成就与挑战",
             ActiveTab::Planner => "下一局推荐",
@@ -116,13 +113,12 @@ impl ActiveTab {
         match self {
             ActiveTab::Overview => "01",
             ActiveTab::Items => "02",
-            ActiveTab::Lab => "04",
-            ActiveTab::Characters => "05",
-            ActiveTab::Achievements => "06",
-            ActiveTab::Planner => "07",
-            ActiveTab::RunHistory => "08",
             ActiveTab::Workshop => "03",
-            ActiveTab::Settings => "09",
+            ActiveTab::Characters => "04",
+            ActiveTab::Achievements => "05",
+            ActiveTab::Planner => "06",
+            ActiveTab::RunHistory => "07",
+            ActiveTab::Settings => "08",
         }
     }
 }
@@ -154,6 +150,7 @@ pub enum ItemsViewMode {
     Browse,
     Unlockables,
     FarmingGuide,
+    Lab,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -89,7 +89,7 @@ impl AtlasApp {
                 }
                 "enc_rel" => {
                     state.active_tab = ActiveTab::Items;
-                    test_pages.enc_view = 3;
+                    test_pages.enc_view = 0;
                     test_pages.item = Some(118);
                 }
                 "enc_full" => {
@@ -113,7 +113,7 @@ impl AtlasApp {
                         .collect();
                 }
                 "settings" => state.active_tab = ActiveTab::Settings,
-                "book" | "book_rune" => {
+                "book" | "book_rune" | "book_drops" => {
                     state.active_tab = ActiveTab::Items;
                     state.items_view_mode = ItemsViewMode::Book;
                 }
@@ -122,7 +122,8 @@ impl AtlasApp {
                     state.items_view_mode = ItemsViewMode::Finder;
                 }
                 "lab" | "lab_dmg" | "lab_luck" | "lab_deal" | "lab_charge" => {
-                    state.active_tab = ActiveTab::Lab;
+                    state.active_tab = ActiveTab::Items;
+                    state.items_view_mode = ItemsViewMode::Lab;
                 }
                 "editor" | "counters" | "extra" | "health" | "archive" => {
                     state.active_tab = ActiveTab::Workshop;
@@ -294,6 +295,9 @@ impl AtlasApp {
                 }
                 "book_rune" => {
                     studio.category = "符文与魂石".into();
+                }
+                "book_drops" => {
+                    studio.category = "掉落物".into();
                 }
                 "lab_deal" => {
                     studio.tool = 3;
@@ -2169,7 +2173,6 @@ impl AtlasApp {
                             ActiveTab::Overview => "总览",
                             ActiveTab::Items => "百科",
                             ActiveTab::Workshop => "工坊",
-                            ActiveTab::Lab => "实验",
                             ActiveTab::Characters => "角色",
                             ActiveTab::Achievements => "成就",
                             ActiveTab::Planner => "推荐",
@@ -4253,6 +4256,7 @@ impl AtlasApp {
                 ("02.3", ItemsViewMode::Unlockables, format!("掉落解锁 ({unl_count})")),
                 ("02.4", ItemsViewMode::FarmingGuide, "同池速刷".to_string()),
                 ("02.5", ItemsViewMode::Finder, "本地识图".into()),
+                ("02.6", ItemsViewMode::Lab, "道具实验室".into()),
             ].into_iter().map(|(code, m, label)| {
                 let active = m == mode;
                 div()
@@ -4302,6 +4306,10 @@ impl AtlasApp {
         if mode==ItemsViewMode::Browse {
             let content=self.item_index(p,cx);
             return div().size_full().min_h_0().flex().flex_col().gap(px(9.)).child(mode_bar.flex_shrink_0()).child(content).into_any_element();
+        }
+        if mode == ItemsViewMode::Lab {
+            let content = self.render_lab(p, cx);
+            return div().size_full().min_h_0().flex().flex_col().gap(px(9.)).child(mode_bar.flex_shrink_0()).child(div().flex_1().min_h_0().w_full().child(content)).into_any_element();
         }
         if matches!(mode,ItemsViewMode::Book|ItemsViewMode::Finder){
             let page=if mode==ItemsViewMode::Book{self.render_book(p,cx)}else{self.render_finder(p,cx)};
@@ -8885,14 +8893,13 @@ impl Render for AtlasApp {
         if self.pages.narrow && !prev_narrow {
             self.pages.inspector_open = false;
         }
-        let fixed = matches!(tab, ActiveTab::Workshop | ActiveTab::Settings | ActiveTab::Lab | ActiveTab::RunHistory)
-            || (tab == ActiveTab::Items && self.state.items_view_mode == ItemsViewMode::Browse)
+        let fixed = matches!(tab, ActiveTab::Workshop | ActiveTab::Settings | ActiveTab::RunHistory)
+            || (tab == ActiveTab::Items && matches!(self.state.items_view_mode, ItemsViewMode::Browse | ItemsViewMode::Lab))
             || tab == ActiveTab::Characters
             || (tab == ActiveTab::Achievements && self.state.ach_view_mode == AchViewMode::Achievements)
             || (tab == ActiveTab::Planner && self.state.planner_view_mode == PlannerViewMode::Routes);
         let body: AnyElement = match tab {
             ActiveTab::Overview => self.render_overview(p, cx).into_any_element(),
-            ActiveTab::Lab => self.render_lab(p, cx),
             ActiveTab::Items => self.render_items(p, cx).into_any_element(),
             ActiveTab::Characters => self.character_matrix(p, cx),
             ActiveTab::Achievements if self.state.ach_view_mode == AchViewMode::Achievements => {

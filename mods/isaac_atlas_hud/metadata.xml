@@ -7,7 +7,7 @@
 - 极低开销架构：1Hz 缓存行与预分配颜色对象，渲染帧零 GC 分配，几乎不占用游戏性能
 - 简洁半透明深色长方形小卡片（1px 细边框、固定宽度自动换行、绝不超屏）：显示 BR/HUSH 倒计时、短名缺失红标与置顶目标
 - 支持快捷键（默认 F8）与进 Boss 房自动隐藏，全部参数接入 Mod Config Menu Pure 中文版 (2494192799)</description>
-    <version>0.5.0</version>
+    <version>0.5.1</version>
     <visibility>Private</visibility>
     <tag id="Lua"/>
     <tag id="Tweaks"/>

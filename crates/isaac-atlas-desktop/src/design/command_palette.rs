@@ -29,6 +29,7 @@ pub enum PaletteAction {
     OpenCharacter(u32),
     SetTheme(AppTheme),
     OpenFinder,
+    OpenLab,
     CreateQuickBackup,
     OpenCommitReview,
     ToggleNavLayout,
@@ -91,7 +92,15 @@ impl AtlasApp {
         }
 
         // 2. 高频工作站动作
-        let actions: [(&str, &str, &str, &str, String, PaletteAction); 6] = [
+        let actions: [(&str, &str, &str, &str, String, PaletteAction); 7] = [
+            (
+                "cmd-lab",
+                "动作",
+                "02.6",
+                "打开道具实验室（伤害/射速/概率/组合计算）",
+                "百科全书 · 02.6 道具实验室".to_string(),
+                PaletteAction::OpenLab,
+            ),
             (
                 "cmd-finder",
                 "动作",
@@ -304,6 +313,11 @@ impl AtlasApp {
             PaletteAction::OpenFinder => {
                 self.state.active_tab = ActiveTab::Items;
                 self.state.items_view_mode = ItemsViewMode::Finder;
+                self.state.bump_motion();
+            }
+            PaletteAction::OpenLab => {
+                self.state.active_tab = ActiveTab::Items;
+                self.state.items_view_mode = ItemsViewMode::Lab;
                 self.state.bump_motion();
             }
             PaletteAction::CreateQuickBackup => {

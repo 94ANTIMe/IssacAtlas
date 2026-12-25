@@ -636,9 +636,8 @@ impl AtlasApp {
             .hovered_item
             .and_then(|id| self.state.display_item_by_id(id))
             .or_else(|| current.clone());
-        let enc_view = if self.pages.enc_view <= 3 {
-            self.pages.enc_view
-        } else if self.pages.list {
+        // 仅保留「矩阵 / 索引」两视图；「对比」已移除，「关系」已内嵌至右侧道具详情与完整档案
+        let enc_view = if self.pages.enc_view == 1 || self.pages.list {
             1
         } else {
             0
@@ -678,7 +677,6 @@ impl AtlasApp {
             a.pages.hovered_item = None;
         }));
 
-        let compare_n = self.pages.compare_items.len();
         let mut tools = row()
             .child(index_number(p, format!("{total:03}"), true))
             .child(choice(
@@ -701,39 +699,6 @@ impl AtlasApp {
                 |a, _, _| {
                     a.pages.enc_view = 1;
                     a.pages.list = true;
-                },
-            ))
-            .child(choice(
-                p,
-                cx,
-                "index-compare",
-                if compare_n > 0 {
-                    format!("对比 ({compare_n})")
-                } else {
-                    "对比".into()
-                },
-                enc_view == 2,
-                |a, _, _| {
-                    a.pages.enc_view = 2;
-                    if a.pages.compare_items.is_empty() {
-                        if let Some(id) = a.pages.item {
-                            a.pages.compare_items.push(id);
-                            if let Some(pr) = pairs().iter().find(|x| x.a == id || x.b == id) {
-                                let partner = if pr.a == id { pr.b } else { pr.a };
-                                a.pages.compare_items.push(partner);
-                            }
-                        }
-                    }
-                },
-            ))
-            .child(choice(
-                p,
-                cx,
-                "index-rel",
-                "关系",
-                enc_view == 3,
-                |a, _, _| {
-                    a.pages.enc_view = 3;
                 },
             ));
         if self.state.active_snapshot.is_some() {
@@ -1423,7 +1388,6 @@ impl AtlasApp {
         if let Some(it) = current {
             let k = it.id;
             let (fg, bg) = p.quality_colors(it.quality);
-            let in_cmp = self.pages.compare_items.contains(&k);
             let pair_cnt = pairs().iter().filter(|x| x.a == k || x.b == k).count();
             let mut hero = div()
                 .flex()
@@ -1586,6 +1550,110 @@ impl AtlasApp {
                     )
                     .child(pool_chips);
             }
+            // 内嵌「协同与关系」（直接置于道具详情中，无需切换独立关系页签）
+            let item_pairs: Vec<_> = pairs()
+                .iter()
+                .filter(|pr| pr.a == k || pr.b == k)
+                .collect();
+            let item_sets: Vec<_> = book()
+                .iter()
+                .filter(|e| e.items.contains(&k))
+                .collect();
+            if !item_pairs.is_empty() || !item_sets.is_empty() {
+                doc = doc.child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(et.accent_primary)
+                        .child(format!(
+                            "协同与关系 // RELATIONS ({} 组合 · {} 套装)",
+                            item_pairs.len(),
+                            item_sets.len()
+                        )),
+                );
+                if !item_sets.is_empty() {
+                    let mut set_row = div().flex().flex_row().flex_wrap().gap(px(5.));
+                    for s in &item_sets {
+                        set_row = set_row.child(status_badge(
+                            format!("{} · {}", s.category, s.name),
+                            p.info,
+                            p.info_soft,
+                            p.info,
+                        ));
+                    }
+                    doc = doc.child(set_row);
+                }
+                if !item_pairs.is_empty() {
+                    let mut rel_list = stack().gap(px(5.));
+                    for (idx, pr) in item_pairs.iter().take(6).enumerate() {
+                        let other = if pr.a == k { pr.b } else { pr.a };
+                        let oname = self
+                            .state
+                            .catalog
+                            .items
+                            .iter()
+                            .find(|x| x.id == other)
+                            .map(|x| x.name_zh.clone())
+                            .unwrap_or_else(|| format!("C{other}"));
+                        let is_conflict = crate::design::editorial::is_negative_clause(&pr.kind)
+                            || crate::design::editorial::is_negative_clause(&pr.detail);
+                        rel_list = rel_list.child(
+                            div()
+                                .id(SharedString::from(format!("insp-rel-{k}-{idx}-{other}")))
+                                .cursor_pointer()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(9.))
+                                .bg(p.card_alt)
+                                .hover(move |s| s.bg(p.card_hover))
+                                .on_click(cx.listener(move |a, _, _, cx| {
+                                    a.pages.item = Some(other);
+                                    cx.notify();
+                                }))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .when_some(self.state.item_image(other), |el, im| {
+                                            el.child(img(im).size(px(22.)))
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.text)
+                                                .child(oname),
+                                        )
+                                        .child(status_badge(
+                                            pr.kind.clone(),
+                                            if is_conflict { p.danger } else { p.success },
+                                            if is_conflict { p.danger_soft } else { p.success_soft },
+                                            if is_conflict { p.danger } else { p.success },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(relative(1.4))
+                                        .text_color(if is_conflict {
+                                            p.danger
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .child(pr.detail.clone()),
+                                ),
+                        );
+                    }
+                    doc = doc.child(rel_list);
+                }
+            }
+
             let mut footer = row()
                 .flex_shrink_0()
                 .p(px(10.))
@@ -1605,33 +1673,8 @@ impl AtlasApp {
                 .child(act(
                     p,
                     cx,
-                    "toggle-cmp-insp",
-                    if in_cmp { "✓ 对比中" } else { "+ 对比" },
-                    in_cmp,
-                    move |a, _, _| {
-                        if let Some(pos) = a.pages.compare_items.iter().position(|&x| x == k) {
-                            a.pages.compare_items.remove(pos);
-                        } else {
-                            if a.pages.compare_items.len() >= 4 {
-                                a.pages.compare_items.remove(0);
-                            }
-                            a.pages.compare_items.push(k);
-                        }
-                    },
-                ))
-                .child(act(
-                    p,
-                    cx,
-                    "open-rel-insp",
-                    "关系图",
-                    false,
-                    move |a, _, _| a.pages.enc_view = 3,
-                ))
-                .child(act(
-                    p,
-                    cx,
                     "lookup-pair",
-                    "实验室",
+                    "02.6 实验室",
                     false,
                     move |a, w, cx| a.open_lab(11, k.to_string(), w, cx),
                 ));
@@ -1743,7 +1786,7 @@ impl AtlasApp {
             .sum();
         let total_slots = chars.len() * MarkKind::ALL_POST_IT.len();
         let mut strip = row()
-            .child(crate::design::editorial::index_number(p, "05", true))
+            .child(crate::design::editorial::index_number(p, "04", true))
             .child(heading(p, "角色通关矩阵"))
             .child(mono(p, format!("困难 {total_hard_done}/{total_slots}")));
         for (key, t) in [
@@ -2177,7 +2220,7 @@ impl AtlasApp {
         let snap = self.state.active_snapshot.as_ref();
         let q = self.state.ach_search_query.trim().to_lowercase();
         let mut tools = row()
-            .child(crate::design::editorial::index_number(p, "06", true))
+            .child(crate::design::editorial::index_number(p, "05", true))
             .child(heading(p, "成就解锁链"))
             .child(
                 div()
