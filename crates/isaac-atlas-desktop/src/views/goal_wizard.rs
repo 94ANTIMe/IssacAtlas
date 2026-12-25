@@ -412,7 +412,7 @@ impl AtlasApp {
                                                 .child(if mod_installed {
                                                     "以下置顶目标已自动同步至游戏内原生 HUD Mod，优先提示剩余缺口"
                                                 } else {
-                                                    "在「08 数据与设置」安装原生 HUD Mod 后，以下置顶目标将自动同步至游戏内提示"
+                                                    "在「数据与设置」安装原生 HUD Mod 后，以下置顶目标将自动同步至游戏内提示"
                                                 }),
                                         ),
                                 )
@@ -515,8 +515,8 @@ impl AtlasApp {
                     .child(
                         div()
                             .relative()
-                            .w(px(330.))
-                            .min_w(px(260.))
+                            .w(px(if self.pages.narrow { 222. } else { 330. }))
+                            .min_w(px(200.))
                             .max_w_full()
                             .p(px(14.))
                             .rounded(px(16.))

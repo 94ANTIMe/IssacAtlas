@@ -107,6 +107,9 @@ pub fn validate_candidate_catalog(
     }
 
     if let Some(prev) = old {
+        if prev.meta.schema_version != candidate.meta.schema_version {
+            errors.push("资料库结构版本不兼容，请使用当前版本支持的资料包".into());
+        }
         if prev.meta.game_version != candidate.meta.game_version {
             warnings.push(format!(
                 "游戏版本从 {:?} 切换为 {:?}",

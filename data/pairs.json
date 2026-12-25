@@ -1,0 +1,380 @@
+[
+  {
+    "a": 118,
+    "b": 395,
+    "kind": "协同",
+    "detail": "科技X优先，不承受硫磺火的射速惩罚，改为发射比普通科技X环更大、判定更宽的硫磺火环。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Brimstone#Synergies"
+  },
+  {
+    "a": 118,
+    "b": 114,
+    "kind": "协同",
+    "detail": "妈妈的菜刀优先且不承受硫磺火的射速惩罚，投出主刀后还会追加一串横穿屏幕的小刀，每把造成2倍以撒的泪伤害，蓄力越满小刀越多。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Brimstone#Synergies"
+  },
+  {
+    "a": 118,
+    "b": 149,
+    "kind": "顺序",
+    "detail": "同时持有谷底石时，先拿吐根酊再拿硫磺火可把吐根的完整+40伤害加到血激光上，先拿硫磺火再补吐根则只增加2点伤害。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Rock_Bottom#Synergies"
+  },
+  {
+    "a": 118,
+    "b": 52,
+    "kind": "覆盖",
+    "detail": "忏悔+中胎儿博士覆盖硫磺火，攻击改为投掷炸弹，不再发射蓄力血激光。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Brimstone#Interactions"
+  },
+  {
+    "a": 118,
+    "b": 562,
+    "kind": "协同",
+    "detail": "谷底石阻止硫磺火带来的射速下降，使蓄力血激光能以以撒的正常射速发射。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Rock_Bottom#Synergies"
+  },
+  {
+    "a": 118,
+    "b": 330,
+    "kind": "协同",
+    "detail": "豆奶让硫磺火蓄满后自动发射，按住开火键可维持血激光不消失，并可在射击中随时转向或用摇杆全向瞄准。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Brimstone#Synergies"
+  },
+  {
+    "a": 118,
+    "b": 329,
+    "kind": "协同",
+    "detail": "鲁多维科科技优先，血激光变成无需蓄力、可操控的大光环，每秒造成15次伤害且不受射速属性影响。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Brimstone#Synergies"
+  },
+  {
+    "a": 118,
+    "b": 531,
+    "kind": "协同",
+    "detail": "泪血症泪弹命中后会爆裂成4-7道硫磺火激光，每道激光每次伤害判定造成100%角色伤害，泪延迟惩罚改为+20。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Brimstone#Synergies"
+  },
+  {
+    "a": 118,
+    "b": 532,
+    "kind": "协同",
+    "detail": "硫磺火射程受到限制，但光束末端会迅速形成穿透性的食泪症泪弹，并可继续喂养变大。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Lachryphagy#Synergies"
+  },
+  {
+    "a": 118,
+    "b": 233,
+    "kind": "协同",
+    "detail": "小小星球让血激光先绕以撒一圈，再向正前方直线射出。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Brimstone#Synergies"
+  },
+  {
+    "a": 118,
+    "b": 68,
+    "kind": "协同",
+    "detail": "科技激光会缠绕在硫磺火血激光上，使伤害变为1.5倍，并可与柯吉猫的头、魔法蘑菇等伤害倍率相乘。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Brimstone#Synergies"
+  },
+  {
+    "a": 118,
+    "b": 331,
+    "kind": "特殊",
+    "detail": "神性的追踪和属性加成仍然生效，但血激光不会附带神性的伤害光环。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Brimstone#Interactions"
+  },
+  {
+    "a": 118,
+    "b": 533,
+    "kind": "覆盖",
+    "detail": "三圣颂被硫磺火覆盖，攻击变为蓄力血激光，不再发射三圣颂光束。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Brimstone#Interactions"
+  },
+  {
+    "a": 118,
+    "b": 261,
+    "kind": "特殊",
+    "detail": "眼球突出让血激光贴脸时造成6倍角色伤害，每远1格衰减13.3%，到7.5格时最低只剩0.1点伤害。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Brimstone#Interactions"
+  },
+  {
+    "a": 118,
+    "b": 168,
+    "kind": "协同",
+    "detail": "史诗胎儿博士接管攻击，但每枚导弹爆炸时会向四周额外射出10道硫磺火激光，大幅提高伤害和覆盖范围。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Brimstone#Synergies"
+  },
+  {
+    "a": 395,
+    "b": 114,
+    "kind": "协同",
+    "detail": "忏悔+中投出的菜刀会被科技X激光环包围，环伤害随蓄力从33%提升到100%角色伤害。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Tech_X#Synergies"
+  },
+  {
+    "a": 395,
+    "b": 149,
+    "kind": "顺序",
+    "detail": "同时持有谷底石时，先拿吐根酊再拿科技X可把吐根的完整+40伤害加到激光环上，先拿科技X再补吐根则只增加2点伤害。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Rock_Bottom#Synergies"
+  },
+  {
+    "a": 395,
+    "b": 52,
+    "kind": "特殊",
+    "detail": "胎儿博士覆盖科技X的蓄力机制，但每发仍会射出一个中央带炸弹的激光环，环伤害等于以撒的伤害。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Tech_X#Synergies"
+  },
+  {
+    "a": 395,
+    "b": 329,
+    "kind": "覆盖",
+    "detail": "科技X覆盖鲁多维科科技，攻击改为蓄力发射激光环，不能再控制单颗大泪弹。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Tech_X#Interactions"
+  },
+  {
+    "a": 395,
+    "b": 330,
+    "kind": "协同",
+    "detail": "豆奶让科技X自动蓄满并连发满蓄力激光环，松键也能放出未满蓄力环，但高射速下更难控制。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Soy_Milk#Synergies"
+  },
+  {
+    "a": 395,
+    "b": 221,
+    "kind": "协同",
+    "detail": "忏悔+中科技X激光环碰到墙壁会反弹一次。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Tech_X#Synergies"
+  },
+  {
+    "a": 395,
+    "b": 224,
+    "kind": "协同",
+    "detail": "忏悔+中科技X激光环命中时会分裂出更小的泪弹。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Tech_X#Synergies"
+  },
+  {
+    "a": 395,
+    "b": 104,
+    "kind": "协同",
+    "detail": "忏悔+中科技X激光环接触敌人时会不断产生小泪弹。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Tech_X#Synergies"
+  },
+  {
+    "a": 395,
+    "b": 229,
+    "kind": "协同",
+    "detail": "萌死戳的肺让科技X额外射出3-5个呈30°扇形散布的激光环，额外环造成主环50%-100%的伤害，但射速除以3.1。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Tech_X#Synergies"
+  },
+  {
+    "a": 395,
+    "b": 168,
+    "kind": "协同",
+    "detail": "史诗胎儿博士的每枚导弹爆炸时会向四周额外射出10道科技激光。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Tech_X#Synergies"
+  },
+  {
+    "a": 395,
+    "b": 531,
+    "kind": "协同",
+    "detail": "泪血症泪弹命中后会爆裂成3-5个大小不一的科技X激光环，每个环造成100%角色伤害。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Tech_X#Synergies"
+  },
+  {
+    "a": 395,
+    "b": 68,
+    "kind": "特殊",
+    "detail": "科技X与科技组合会发射被科技激光缠绕的硫磺火样式环，但仅这两件时不会获得1.5倍伤害倍率。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Tech_X#Synergies"
+  },
+  {
+    "a": 330,
+    "b": 562,
+    "kind": "协同",
+    "detail": "谷底石让豆奶的巨幅射速提升生效而不降低当前伤害，但0.2倍伤害惩罚仍在后台计算，之后很难再把伤害提高到原值以上。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Soy_Milk#Synergies"
+  },
+  {
+    "a": 330,
+    "b": 561,
+    "kind": "覆盖",
+    "detail": "杏仁奶覆盖豆奶，两者不叠加，泪弹和伤害不会获得额外效果。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Soy_Milk#Interactions"
+  },
+  {
+    "a": 330,
+    "b": 52,
+    "kind": "特殊",
+    "detail": "忏悔+中豆奶让胎儿博士快速连发低伤害迷你炸弹，炸弹之间不再互相击退。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Soy_Milk#Interactions"
+  },
+  {
+    "a": 330,
+    "b": 261,
+    "kind": "冲突",
+    "detail": "豆奶的伤害大减会让眼球突出的泪弹更快消失，略微缩短有效射程。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Soy_Milk#Interactions"
+  },
+  {
+    "a": 330,
+    "b": 331,
+    "kind": "协同",
+    "detail": "豆奶的伤害惩罚不影响神性泪弹光环的伤害，光环仍按自身伤害结算。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Soy_Milk#Synergies"
+  },
+  {
+    "a": 330,
+    "b": 245,
+    "kind": "协同",
+    "detail": "忏悔+中豆奶配完美视力（20/20）总伤害提高60%而非翻倍，双发弹道也更容易控制击退方向。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Soy_Milk#Synergies"
+  },
+  {
+    "a": 330,
+    "b": 149,
+    "kind": "协同",
+    "detail": "豆奶的超高射速让吐根酊变成铺满屏幕的低伤害爆炸，形成密集爆炸火力。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Soy_Milk#Synergies"
+  },
+  {
+    "a": 330,
+    "b": 316,
+    "kind": "特殊",
+    "detail": "忏悔+中诅咒之眼会在满蓄力时自动发射，而豆奶让人无法保持满蓄力，蓄力中受伤传送的风险更高。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Soy_Milk#Synergies"
+  },
+  {
+    "a": 330,
+    "b": 229,
+    "kind": "协同",
+    "detail": "忏悔+中豆奶让萌死戳的肺无需蓄力，持续连发霰弹泪幕。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Soy_Milk#Synergies"
+  },
+  {
+    "a": 562,
+    "b": 149,
+    "kind": "协同",
+    "detail": "谷底石保留吐根酊的+40伤害加成，同时阻止其射速下降。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Rock_Bottom#Synergies"
+  },
+  {
+    "a": 562,
+    "b": 169,
+    "kind": "协同",
+    "detail": "谷底石让巨人独眼的2倍伤害倍率生效，而不承受其射速或弹速下降。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Rock_Bottom#Synergies"
+  },
+  {
+    "a": 562,
+    "b": 2,
+    "kind": "协同",
+    "detail": "谷底石让内眼的三发齐射不承受自身射速惩罚，同时保留三发泪弹，后续伤害和射速倍率仍照常计算。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Rock_Bottom#Synergies"
+  },
+  {
+    "a": 562,
+    "b": 153,
+    "kind": "协同",
+    "detail": "谷底石让变异蜘蛛的四发齐射不承受自身射速惩罚，同时保留四发泪弹，后续伤害和射速倍率仍照常计算。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Rock_Bottom#Synergies"
+  },
+  {
+    "a": 114,
+    "b": 52,
+    "kind": "覆盖",
+    "detail": "忏悔+中妈妈的菜刀覆盖胎儿博士，攻击变回可蓄力投掷的菜刀，不再发射炸弹。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Mom%27s_Knife#Interactions"
+  },
+  {
+    "a": 114,
+    "b": 329,
+    "kind": "协同",
+    "detail": "鲁多维科科技让妈妈的菜刀变成可操控的悬浮刀，造成2倍以撒伤害，伤害频率按5点泪延迟计算并忽略射速属性。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Mom%27s_Knife#Synergies"
+  },
+  {
+    "a": 114,
+    "b": 233,
+    "kind": "协同",
+    "detail": "忏悔+中妈妈的菜刀会以极快速度绕以撒旋转，判定范围大幅增加，能持续覆盖四周。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Mom%27s_Knife#Synergies"
+  },
+  {
+    "a": 114,
+    "b": 261,
+    "kind": "协同",
+    "detail": "忏悔+中妈妈的菜刀不论飞行距离始终造成3倍伤害。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Mom%27s_Knife#Synergies"
+  },
+  {
+    "a": 114,
+    "b": 104,
+    "kind": "协同",
+    "detail": "忏悔+中妈妈的菜刀首次命中敌人时会垂直分裂出两把刀，分裂出的刀还能继续分裂。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Mom%27s_Knife#Synergies"
+  },
+  {
+    "a": 52,
+    "b": 531,
+    "kind": "特殊",
+    "detail": "泪血症优先，主泪会炸裂成3-5枚同时爆炸的炸弹，分裂炸弹按主泪伤害的胎儿博士公式减半结算，泪延迟惩罚改为+10。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Dr._Fetus#Synergies"
+  },
+  {
+    "a": 52,
+    "b": 229,
+    "kind": "覆盖",
+    "detail": "萌死戳的肺优先，不承受胎儿博士的射速惩罚，一次喷出6枚在不同时间爆炸的炸弹，多发道具每件再加1枚（上限21枚）。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Dr._Fetus#Synergies"
+  },
+  {
+    "a": 52,
+    "b": 233,
+    "kind": "冲突",
+    "detail": "小小星球让胎儿博士的炸弹不受控地绕着玩家乱飞，极易炸到自己。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Dr._Fetus#Interactions"
+  },
+  {
+    "a": 52,
+    "b": 168,
+    "kind": "覆盖",
+    "detail": "史诗胎儿博士覆盖胎儿博士，攻击改为用十字准星召唤导弹轰炸，不再连发炸弹。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Epic_Fetus#Interactions"
+  },
+  {
+    "a": 168,
+    "b": 330,
+    "kind": "冲突",
+    "detail": "豆奶大幅降低史诗胎儿博士的导弹伤害，但导弹受固定发射间隔限制，射速不会随之明显提高。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Epic_Fetus#Interactions"
+  },
+  {
+    "a": 168,
+    "b": 329,
+    "kind": "覆盖",
+    "detail": "史诗胎儿博士覆盖鲁多维科科技，攻击仍是十字准星导弹，不能控制单颗悬浮泪弹。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Epic_Fetus#Interactions"
+  },
+  {
+    "a": 149,
+    "b": 533,
+    "kind": "协同",
+    "detail": "忏悔+中三圣颂光束带毒，命中敌人或障碍时爆炸造成10+2倍光束伤害，光束根部碰到敌人或障碍还会额外爆炸造成角色伤害。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Ipecac#Synergies"
+  },
+  {
+    "a": 149,
+    "b": 68,
+    "kind": "协同",
+    "detail": "忏悔+中吐根酊使科技激光带毒，命中敌人或障碍时爆炸造成10+2倍以撒伤害，并保留吐根除伤害外的其余属性变化。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Ipecac#Synergies"
+  },
+  {
+    "a": 169,
+    "b": 532,
+    "kind": "协同",
+    "detail": "巨人独眼大幅提高食泪症泪弹通过喂养可长到的最大体积，使合并后的大泪弹更强。",
+    "source": "https://bindingofisaacrebirth.wiki.gg/wiki/Polyphemus#Interactions"
+  }
+]

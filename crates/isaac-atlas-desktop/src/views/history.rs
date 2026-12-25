@@ -27,7 +27,7 @@ impl AtlasApp {
             .relative()
             .w_full()
             .p(px(16.))
-            .rounded(px(16.))
+            .rounded(px(18.))
             .bg(p.card)
             .border_1()
             .border_color(p.success)
@@ -85,7 +85,7 @@ impl AtlasApp {
                                     .cursor_pointer()
                                     .px(px(11.))
                                     .py(px(5.))
-                                    .rounded(px(999.))
+                                    .rounded(px(8.))
                                     .bg(p.accent)
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
@@ -103,7 +103,7 @@ impl AtlasApp {
                                     .cursor_pointer()
                                     .px(px(9.))
                                     .py(px(5.))
-                                    .rounded(px(999.))
+                                    .rounded(px(8.))
                                     .bg(if mask { p.success_soft } else { p.card_alt })
                                     .border_1()
                                     .border_color(if mask { p.success } else { p.border })
@@ -121,7 +121,7 @@ impl AtlasApp {
                                     .cursor_pointer()
                                     .px(px(10.))
                                     .py(px(5.))
-                                    .rounded(px(999.))
+                                    .rounded(px(8.))
                                     .bg(p.card_alt)
                                     .border_1()
                                     .border_color(p.border)
@@ -141,7 +141,7 @@ impl AtlasApp {
                                     .cursor_pointer()
                                     .px(px(10.))
                                     .py(px(5.))
-                                    .rounded(px(999.))
+                                    .rounded(px(8.))
                                     .bg(p.card_alt)
                                     .text_xs()
                                     .text_color(p.text_muted)
@@ -162,7 +162,7 @@ impl AtlasApp {
                     el.child(
                         div()
                             .p(px(10.))
-                            .rounded(px(12.))
+                            .rounded(px(8.))
                             .bg(p.card_alt)
                             .border_1()
                             .border_color(p.border)
@@ -182,7 +182,7 @@ impl AtlasApp {
                                     div()
                                         .px(px(8.))
                                         .py(px(3.))
-                                        .rounded(px(999.))
+                                        .rounded(px(8.))
                                         .bg(p.danger_soft)
                                         .border_1()
                                         .border_color(p.danger)
@@ -222,7 +222,7 @@ impl AtlasApp {
                                         .cursor_pointer()
                                         .px(px(8.))
                                         .py(px(3.))
-                                        .rounded(px(999.))
+                                        .rounded(px(8.))
                                         .bg(qbg)
                                         .flex()
                                         .flex_row()
@@ -266,59 +266,11 @@ impl AtlasApp {
         let st = &report.stats;
         let epoch = self.state.motion_epoch;
 
-        let dim_row = |label: &'static str, cur: usize, tot: usize, col: Rgba| {
-            let pct = if tot == 0 {
-                0.0
-            } else {
-                (cur as f32 / tot as f32).clamp(0.0, 1.0)
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_secondary)
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.text)
-                                .child(format!("{cur} / {tot}")),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(6.))
-                        .rounded(px(999.))
-                        .bg(p.card_alt)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(pct))
-                                .rounded(px(999.))
-                                .bg(col),
-                        ),
-                )
-        };
-
         let left_card = div()
             .w_full()
             .h_full()
             .p(px(18.))
-            .rounded(px(16.))
+            .rounded(px(18.))
             .bg(p.card)
             .border_1()
             .border_color(p.border)
@@ -346,7 +298,7 @@ impl AtlasApp {
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.text)
-                                    .child("死神（Dead God）综合进度"),
+                                    .child("最近进度与导出"),
                             )
                             .child(motion::vektor_status_pill(
                                 format!("{:.1}%", dg.overall_percent),
@@ -368,7 +320,7 @@ impl AtlasApp {
                                     .cursor_pointer()
                                     .px(px(10.))
                                     .py(px(5.))
-                                    .rounded(px(999.))
+                                    .rounded(px(8.))
                                     .bg(p.accent)
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
@@ -386,7 +338,7 @@ impl AtlasApp {
                                     .cursor_pointer()
                                     .px(px(9.))
                                     .py(px(5.))
-                                    .rounded(px(999.))
+                                    .rounded(px(8.))
                                     .bg(if mask { p.success_soft } else { p.card_alt })
                                     .border_1()
                                     .border_color(if mask { p.success } else { p.border })
@@ -404,7 +356,7 @@ impl AtlasApp {
                                     .cursor_pointer()
                                     .px(px(10.))
                                     .py(px(5.))
-                                    .rounded(px(999.))
+                                    .rounded(px(8.))
                                     .bg(p.card_alt)
                                     .border_1()
                                     .border_color(p.border)
@@ -420,30 +372,14 @@ impl AtlasApp {
                             ),
                     ),
             )
-            .child(dim_row(
-                "全成就解锁",
-                dg.achievements_unlocked,
-                dg.achievements_total,
-                p.accent,
-            ))
-            .child(dim_row(
-                "图鉴道具收集",
-                dg.items_collected,
-                dg.items_total,
-                p.info,
-            ))
-            .child(dim_row(
-                "34 角色困难红标",
-                dg.hard_marks,
-                dg.hard_marks_total,
-                p.danger,
-            ))
-            .child(dim_row(
-                "45 项挑战完成",
-                dg.challenges_completed,
-                dg.challenges_total,
-                p.warning,
-            ));
+            .children(self.state.timeline.iter().take(3).map(|entry| {
+                div().border_t_1().border_color(p.hairline).pt(px(9.)).flex().flex_col().gap(px(5.))
+                    .child(div().flex().flex_wrap().gap(px(8.)).text_xs().text_color(p.text_muted)
+                        .child(entry.timestamp_label.clone()).child(entry.save_label.clone()))
+                    .child(div().text_sm().text_color(p.text_secondary).child(entry.summary_zh.clone()))
+            }))
+            .when(self.state.timeline.is_empty(), |d| d.child(div().text_sm()
+                .text_color(p.text_secondary).child("读取存档后，在这里查看最近三次进度变化。")));
 
         let stat_tile =
             |code: &'static str, title: &'static str, val: String, sub: &'static str, accent: Rgba| {
@@ -452,7 +388,7 @@ impl AtlasApp {
                     .flex_1()
                     .min_w(px(95.))
                     .p(px(10.))
-                    .rounded(px(12.))
+                    .rounded(px(8.))
                     .bg(p.card_alt)
                     .border_1()
                     .border_color(p.border)
@@ -515,7 +451,7 @@ impl AtlasApp {
             .w_full()
             .h_full()
             .p(px(18.))
-            .rounded(px(16.))
+            .rounded(px(18.))
             .bg(p.card)
             .border_1()
             .border_color(p.border)
@@ -544,7 +480,7 @@ impl AtlasApp {
                             .cursor_pointer()
                             .px(px(10.))
                             .py(px(5.))
-                            .rounded(px(999.))
+                            .rounded(px(8.))
                             .bg(p.accent_soft)
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -725,7 +661,7 @@ impl AtlasApp {
                             .cursor_pointer()
                             .px(px(12.))
                             .py(px(5.))
-                            .rounded(px(999.))
+                            .rounded(px(8.))
                             .bg(p.card_alt)
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -761,7 +697,7 @@ impl AtlasApp {
                     .children(entries.into_iter().map(|e| {
                         div()
                             .p(px(12.))
-                            .rounded(px(12.))
+                            .rounded(px(8.))
                             .bg(p.card_alt)
                             .border_1()
                             .border_color(p.border)

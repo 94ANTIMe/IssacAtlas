@@ -310,6 +310,7 @@ pub fn discover_in_roots(
 
 /// 自动探测本机常见 Steam 与 Documents 路径（仅在用户主动调用扫描时使用）。
 pub fn discover_local_machine() -> DiscoveryResult {
+    if std::env::var_os("ISAAC_ATLAS_TEST_HOME").is_some(){return discover_in_roots(None,None);}
     let steam_candidates = [
         PathBuf::from(r"C:\Program Files (x86)\Steam"),
         PathBuf::from(r"C:\Program Files\Steam"),

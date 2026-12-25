@@ -299,6 +299,7 @@ pub fn inspect_mod_environment_for_game_dir(
 
 /// 检查本机游戏目录及 HUD Mod 环境状态。
 pub fn inspect_mod_environment(bundled_mod_dir: Option<&Path>) -> ModEnvironmentStatus {
+    if std::env::var_os("ISAAC_ATLAS_TEST_HOME").is_some(){return ModEnvironmentStatus::default();}
     let game_dir = detect_isaac_game_dir();
     let docs_dir = dirs::document_dir();
     inspect_mod_environment_for_game_dir(

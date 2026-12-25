@@ -1,10 +1,4 @@
-//! 安全原地二进制存档修改器、自动时间戳备份管家与槽位克隆引擎。
-//!
-//! 设计原则：
-//! - 严格**原地字节补丁（in-place patch）**：不改变文件长度、不重建 Chunk 头、不触碰变长 Chunk 11（Bestiary）；
-//! - 任何修改完成后立即重算 `[0x10 .. len-4]` CRC32 并用 `parse_save_bytes` 完整回读校验；
-//! - 覆写磁盘前自动备份原文件至 `%LOCALAPPDATA%\IsaacAtlas\backups\`，并通过临时文件 + 原子替换写入。
-
+//! 安全存档编辑 · 一致性检查、变长图鉴写入与版本快照。
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,7 +46,13 @@ impl EditorPreset {
 
 /// 待应用的存档增量补丁（所有字段均可独立叠加，空则不做任何修改）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SavePatch {
+    pub counters: BTreeMap<u32, u32>,
+    #[serde(with = "pairs")]
+    pub extra: BTreeMap<(u32, u32), u32>,
+    #[serde(with = "pairs")]
+    pub monsters: BTreeMap<(u32, u32), u32>,
     /// Chunk 1：成就开关（direct ID -> true/false）
     pub achievements: BTreeMap<u32, bool>,
     /// Chunk 4：图鉴已收集道具开关（direct ID -> true/false）
@@ -60,6 +60,7 @@ pub struct SavePatch {
     /// Chunk 7：挑战完成状态（1..=45 -> true/false）
     pub completed_challenges: BTreeMap<u32, bool>,
     /// Chunk 2：角色通关标记（(char_id, MarkKind) -> NotBeaten/Normal/Hard）
+    #[serde(with = "pairs")]
     pub marks: BTreeMap<(u32, MarkKind), MarkCompletion>,
     /// Chunk 2 [20]：商店捐款机（安全限幅 0..=999）
     pub shop_donation_coins: Option<u32>,
@@ -75,7 +76,10 @@ pub struct SavePatch {
 
 impl SavePatch {
     pub fn is_empty(&self) -> bool {
-        self.achievements.is_empty()
+        self.counters.is_empty()
+            && self.extra.is_empty()
+            && self.monsters.is_empty()
+            && self.achievements.is_empty()
             && self.collected_items.is_empty()
             && self.completed_challenges.is_empty()
             && self.marks.is_empty()
@@ -87,7 +91,10 @@ impl SavePatch {
     }
 
     pub fn change_count(&self) -> usize {
-        let mut n = self.achievements.len()
+        let mut n = self.extra.len()
+            + self.monsters.len()
+            + self.counters.len()
+            + self.achievements.len()
             + self.collected_items.len()
             + self.completed_challenges.len()
             + self.marks.len();
@@ -116,10 +123,23 @@ impl SavePatch {
     /// 生成供界面预览的中文改动摘要列表。
     pub fn summary_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        for (label, n) in [
+            ("事件计数", self.counters.len()),
+            ("扩展记录", self.extra.len()),
+            ("怪物记录", self.monsters.len()),
+        ] {
+            if n > 0 {
+                lines.push(format!("{label} × {n}"));
+            }
+        }
         if !self.marks.is_empty() {
             lines.push(format!("角色通关标记：{} 项", self.marks.len()));
         }
-        if !self.achievements.is_empty() {
+        if !self.counters.is_empty()
+            && self.extra.is_empty()
+            && self.monsters.is_empty()
+            && self.achievements.is_empty()
+        {
             let on = self.achievements.values().filter(|&&v| v).count();
             let off = self.achievements.len() - on;
             lines.push(format!("成就状态：解锁 +{on} / 取消 -{off}"));
@@ -230,6 +250,7 @@ pub fn apply_save_patch_bytes(
 ) -> Result<(Vec<u8>, PatchApplySummary)> {
     // 1. 先验证原文件结构与 CRC32
     let snap = parse_save_bytes(original, SaveSource::ExternalImported, layout)?;
+    crate::workbench::validate_patch(&snap, patch, layout)?;
     let mut out = original.to_vec();
 
     let chunk_1 = snap.chunks.iter().find(|c| c.chunk_type == 1);
@@ -296,7 +317,7 @@ pub fn apply_save_patch_bytes(
                     MarkCompletion::Normal => 1,
                     MarkCompletion::Hard => 2,
                 };
-                if write_u32(&mut out, idx, raw) {
+                if write_u32(&mut out, idx, (snap.event_counters[idx] & !3) | raw) {
                     applied_marks += 1;
                 }
             }
@@ -333,6 +354,52 @@ pub fn apply_save_patch_bytes(
         }
     }
 
+    for (&index, &value) in &patch.counters {
+        let start = chunk_2.unwrap().body_offset + 4 * index as usize;
+        out[start..start + 4].copy_from_slice(&value.to_le_bytes());
+        applied_counters += 1;
+    }
+    for (&(kind, index), &value) in &patch.extra {
+        let block = snap.chunks.iter().find(|c| c.chunk_type == kind).unwrap();
+        let width = if matches!(kind, 3 | 8) { 4 } else { 1 };
+        let start = block.body_offset + width * index as usize;
+        out[start..start + width].copy_from_slice(&value.to_le_bytes()[..width]);
+        applied_counters += 1;
+    }
+    if !patch.monsters.is_empty() {
+        let block = &snap.chunks[10];
+        let mut pos = block.body_offset;
+        let mut body = Vec::new();
+        for section in [4u32, 2, 3, 1] {
+            let bytes =
+                u32::from_le_bytes(original[pos + 4..pos + 8].try_into().unwrap()) as usize * 2;
+            let mut segment = original[pos + 8..pos + 8 + bytes].to_vec();
+            pos += 8 + bytes;
+            let mut changes: BTreeMap<u32, u32> = patch
+                .monsters
+                .iter()
+                .filter_map(|(&(k, j), &v)| (j == section).then_some((k, v)))
+                .collect();
+            for record in segment.chunks_exact_mut(8) {
+                let key = u32::from_le_bytes(record[..4].try_into().unwrap());
+                if let Some(value) = changes.remove(&key) {
+                    record[4..].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            for (key, value) in changes {
+                if value > 0 {
+                    segment.extend_from_slice(&key.to_le_bytes());
+                    segment.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            body.extend_from_slice(&section.to_le_bytes());
+            body.extend_from_slice(&(segment.len() as u32 / 2).to_le_bytes());
+            body.extend(segment);
+        }
+        out[block.byte_offset + 4..block.byte_offset + 8]
+            .copy_from_slice(&((body.len() as u32 - 32) / 2).to_le_bytes());
+        out.splice(block.body_offset..pos, body);
+    }
     // 6. 重算末尾 4 字节 CRC32 校验和
     let checksum_pos = out.len() - SAVE_CHECKSUM_LEN;
     let new_checksum = calc_afterbirth_checksum(&out[SAVE_HEADER_LEN..checksum_pos]);
@@ -340,8 +407,48 @@ pub fn apply_save_patch_bytes(
 
     // 7. 二次完整解析回读自检（若校验或 Chunk 结构异常立即报错，绝不返回损坏字节）
     let verified = parse_save_bytes(&out, SaveSource::ExternalImported, layout)?;
-    if !verified.checksum_valid || verified.file_size != original.len() {
-        return Err(AtlasError::Other("补丁回读校验异常：文件长度或校验和不符合预期".into()));
+    let mismatch = patch
+        .achievements
+        .iter()
+        .any(|(k, v)| verified.unlocked_achievements.contains(k) != *v)
+        || patch
+            .collected_items
+            .iter()
+            .any(|(k, v)| verified.collected_items.contains(k) != *v)
+        || patch
+            .completed_challenges
+            .iter()
+            .any(|(k, v)| verified.completed_challenges.contains(k) != *v)
+        || patch
+            .marks
+            .iter()
+            .any(|(&(cid, m), &v)| verified.mark_for(cid, m) != v)
+        || patch
+            .counters
+            .iter()
+            .any(|(&k, &v)| verified.event_counters.get(k as usize) != Some(&v))
+        || patch.extra.iter().any(|(&(c, k), &v)| {
+            verified
+                .extras
+                .get(&c)
+                .and_then(|rows| rows.get(k as usize))
+                != Some(&v)
+        });
+    if mismatch
+        || !verified.checksum_valid
+        || verified.layout != snap.layout
+        || (patch.monsters.is_empty() && verified.file_size != original.len())
+        || patch.monsters.iter().any(|(&(k, j), &v)| {
+            verified
+                .bestiary
+                .get(&k)
+                .map_or(0, |e| e.values[j as usize - 1])
+                != v
+        })
+    {
+        return Err(AtlasError::Other(
+            "补丁回读校验异常：文件长度或校验和不符合预期".into(),
+        ));
     }
 
     Ok((
@@ -370,6 +477,10 @@ pub struct BackupRecord {
     pub file_size: u64,
     pub sha256: String,
     pub note: String,
+    #[serde(default)]
+    pub automatic: bool,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 fn backups_index_path(backups_dir: &Path) -> PathBuf {
@@ -427,14 +538,19 @@ fn save_backups_index(backups_dir: &Path, records: &[BackupRecord]) -> Result<()
         source: e,
     })?;
     let body = serde_json::to_string_pretty(records)?;
-    fs::write(backups_index_path(backups_dir), body).map_err(|e| AtlasError::Io {
-        path: backups_index_path(backups_dir),
-        source: e,
-    })
+    crate::workbench::replace_verified(&backups_index_path(backups_dir), body.as_bytes(), None)
 }
 
 /// 对指定 `.dat` 存档创建带时间戳的完整备份快照。
 pub fn create_backup(source_path: &Path, backups_dir: &Path, note: &str) -> Result<BackupRecord> {
+    snapshot_file(source_path, backups_dir, note, false)
+}
+pub fn snapshot_file(
+    source_path: &Path,
+    backups_dir: &Path,
+    note: &str,
+    automatic: bool,
+) -> Result<BackupRecord> {
     let bytes = fs::read(source_path).map_err(|e| AtlasError::Io {
         path: source_path.to_path_buf(),
         source: e,
@@ -454,12 +570,26 @@ pub fn create_backup(source_path: &Path, backups_dir: &Path, note: &str) -> Resu
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("save");
-    let id = format!("{stem}_{ts_ms}");
+    let mut records = checked_index(backups_dir)?;
+    if automatic {
+        parse_save_bytes(
+            &bytes,
+            SaveSource::ExternalImported,
+            &ChecklistLayout::default(),
+        )?;
+        let hash = sha256_hex(&bytes);
+        if let Some(old) = records.iter().find(|r| {
+            r.automatic
+                && r.source_path == source_path
+                && r.sha256 == hash
+                && crate::workbench::disk_hash(&r.backup_path).ok().as_ref() == Some(&hash)
+        }) {
+            return Ok(old.clone());
+        }
+    }
+    let id = format!("{stem}_{ts_ms}_{}", crate::workbench::unique_id());
     let backup_path = backups_dir.join(format!("{id}.dat"));
-    fs::write(&backup_path, &bytes).map_err(|e| AtlasError::Io {
-        path: backup_path.clone(),
-        source: e,
-    })?;
+    crate::workbench::replace_verified(&backup_path, &bytes, Some(""))?;
 
     let record = BackupRecord {
         id,
@@ -471,12 +601,31 @@ pub fn create_backup(source_path: &Path, backups_dir: &Path, note: &str) -> Resu
         file_size: bytes.len() as u64,
         sha256: sha256_hex(&bytes),
         note: note.to_string(),
+        automatic,
+        pinned: false,
     };
 
-    let mut records = list_backups(backups_dir);
     records.insert(0, record.clone());
-    records.truncate(100);
+    let mut older = Vec::new();
+    let mut count = 0;
+    if automatic {
+        records.retain(|r| {
+            if r.source_path == source_path && r.automatic && !r.pinned {
+                count += 1;
+                if count > 50 {
+                    older.push(r.clone());
+                    return false;
+                }
+            }
+            true
+        });
+    }
     save_backups_index(backups_dir, &records)?;
+    for r in older {
+        if owned(&r, backups_dir) {
+            let _ = fs::remove_file(r.backup_path);
+        }
+    }
     Ok(record)
 }
 
@@ -487,59 +636,69 @@ pub fn backup_and_write_save_atomic(
     backups_dir: &Path,
     note: &str,
 ) -> Result<Option<BackupRecord>> {
-    // 写入前最后一次校验字节合法性
-    let expected_sha = sha256_hex(patched_bytes);
-    parse_save_bytes(
+    let hash = crate::workbench::disk_hash(target_path)?;
+    write_checked(target_path, patched_bytes, backups_dir, note, &hash)
+}
+pub fn write_checked(
+    target_path: &Path,
+    patched_bytes: &[u8],
+    backups_dir: &Path,
+    note: &str,
+    expected: &str,
+) -> Result<Option<BackupRecord>> {
+    let snap = parse_save_bytes(
         patched_bytes,
         SaveSource::ExternalImported,
         &ChecklistLayout::default(),
     )?;
-
-    let backup = if target_path.is_file() {
-        Some(create_backup(target_path, backups_dir, note)?)
+    if !snap.layout.writable() {
+        return Err(AtlasError::Other("不支持该版本的写入".into()));
+    }
+    if crate::workbench::disk_hash(target_path)? != expected {
+        return Err(AtlasError::Other(
+            "目标文件已经变化，请重新加载并预览".into(),
+        ));
+    }
+    let backup = if !expected.is_empty() {
+        let old = crate::parse_save_file(target_path, SaveSource::ExternalImported)?;
+        if old.layout != snap.layout {
+            return Err(AtlasError::Other(
+                "不允许跨布局覆盖存档，请另存为新文件".into(),
+            ));
+        }
+        let r = create_backup(target_path, backups_dir, note)?;
+        if r.sha256 != expected {
+            return Err(AtlasError::Other("备份时源文件发生变化，已中止".into()));
+        }
+        Some(r)
     } else {
         None
     };
-
-    if let Some(parent) = target_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| AtlasError::Io {
-                path: parent.to_path_buf(),
-                source: e,
-            })?;
-        }
-    }
-
-    let (ts_ms, _) = now_unix_and_label();
-    let tmp_path = target_path.with_extension(format!("dat.isaacatlas_tmp_{ts_ms}"));
-    fs::write(&tmp_path, patched_bytes).map_err(|e| AtlasError::Io {
-        path: tmp_path.clone(),
-        source: e,
-    })?;
-
-    // 读回临时文件二次确认 SHA-256 与 CRC32
-    let readback = fs::read(&tmp_path).map_err(|e| AtlasError::Io {
-        path: tmp_path.clone(),
-        source: e,
-    })?;
-    if sha256_hex(&readback) != expected_sha {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(AtlasError::Other("临时文件回读校验不一致，已中止写入并保留原存档".into()));
-    }
-
-    // Windows 上 fs::rename 不覆盖已存在目标时的安全替换
-    if target_path.exists() {
-        let _ = fs::remove_file(target_path);
-    }
-    fs::rename(&tmp_path, target_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        AtlasError::Io {
-            path: target_path.to_path_buf(),
-            source: e,
-        }
-    })?;
-
+    crate::workbench::replace_verified(target_path, patched_bytes, Some(expected))?;
     Ok(backup)
+}
+fn owned(r: &BackupRecord, dir: &Path) -> bool {
+    r.backup_path.parent() == Some(dir)
+        && r.backup_path
+            .file_name()
+            .is_some_and(|f| f == std::ffi::OsStr::new(&format!("{}.dat", r.id)))
+}
+fn checked_index(dir: &Path) -> Result<Vec<BackupRecord>> {
+    let path = backups_index_path(dir);
+    if path.exists() {
+        let data = fs::read(&path).map_err(|source| AtlasError::Io { path, source })?;
+        let _: Vec<BackupRecord> = serde_json::from_slice(&data)?;
+    }
+    Ok(list_backups(dir))
+}
+pub fn pin_backup(dir: &Path, id: &str) -> Result<()> {
+    let mut records = checked_index(dir)?;
+    let rec = records
+        .iter_mut()
+        .find(|r| r.id == id)
+        .ok_or_else(|| AtlasError::Other("备份已失效".into()))?;
+    rec.pinned = !rec.pinned;
+    save_backups_index(dir, &records)
 }
 
 /// 一键恢复指定备份至目标路径（恢复前会自动给当前文件留一份回滚保护备份）。
@@ -552,6 +711,9 @@ pub fn restore_backup(
         path: record.backup_path.clone(),
         source: e,
     })?;
+    if sha256_hex(&bytes) != record.sha256 {
+        return Err(AtlasError::Other("备份内容已变更，拒绝恢复".into()));
+    }
     backup_and_write_save_atomic(
         target_path,
         &bytes,
@@ -565,8 +727,11 @@ pub fn delete_backup(backup_id: &str, backups_dir: &Path) -> Result<()> {
     let mut records = list_backups(backups_dir);
     if let Some(pos) = records.iter().position(|r| r.id == backup_id) {
         let rec = records.remove(pos);
-        if rec.backup_path.is_file() {
-            let _ = fs::remove_file(&rec.backup_path);
+        if owned(&rec, backups_dir) && rec.backup_path.is_file() {
+            fs::remove_file(&rec.backup_path).map_err(|source| AtlasError::Io {
+                path: rec.backup_path,
+                source,
+            })?;
         }
         save_backups_index(backups_dir, &records)?;
     }
@@ -599,21 +764,10 @@ mod tests {
         spec.unlocked_achievements = vec![29];
         spec.collected_items = vec![105];
         spec.completed_challenges = vec![1];
-        let mut orig = build_synthetic_save(&spec);
+        let orig = build_synthetic_save(&spec);
 
-        // 模拟尾部存在额外未触碰字节（如 Chunk 11 Bestiary）：重算原文件 CRC32
-        let tail_payload = b"BESTIARY_SENTINEL_BYTES_123456";
-        let crc_pos = orig.len() - SAVE_CHECKSUM_LEN;
-        let mut with_chunk11 = Vec::new();
-        with_chunk11.extend_from_slice(&orig[..crc_pos]);
-        // Chunk 11 header: type=11, declared_size=len, entry_count=0
-        with_chunk11.extend_from_slice(&11u32.to_le_bytes());
-        with_chunk11.extend_from_slice(&(tail_payload.len() as u32).to_le_bytes());
-        with_chunk11.extend_from_slice(&0u32.to_le_bytes());
-        with_chunk11.extend_from_slice(tail_payload);
-        let crc = calc_afterbirth_checksum(&with_chunk11[SAVE_HEADER_LEN..]);
-        with_chunk11.extend_from_slice(&crc.to_le_bytes());
-        orig = with_chunk11;
+        // 使用完整的 10R 结构，校验未修改的怪物图鉴、访问记录和加载计数。
+        let tail_payload = orig[orig.len() - 4 - 97..orig.len() - 4].to_vec();
 
         let mut patch = SavePatch::default();
         patch.achievements.insert(491, true);
@@ -621,8 +775,12 @@ mod tests {
         patch.collected_items.insert(331, true);
         patch.completed_challenges.insert(2, true);
         patch.completed_challenges.insert(39, true);
-        patch.marks.insert((17, MarkKind::Beast), MarkCompletion::Hard);
-        patch.marks.insert((0, MarkKind::Mother), MarkCompletion::Normal);
+        patch
+            .marks
+            .insert((17, MarkKind::Beast), MarkCompletion::Hard);
+        patch
+            .marks
+            .insert((0, MarkKind::Mother), MarkCompletion::Normal);
         patch.shop_donation_coins = Some(1234); // 应自动限幅为 999
         patch.greed_donation_coins = Some(999);
         patch.eden_tokens = Some(77);
@@ -637,7 +795,7 @@ mod tests {
         let orig_tail_start = orig.len() - SAVE_CHECKSUM_LEN - tail_payload.len();
         assert_eq!(
             &patched[orig_tail_start..patched.len() - SAVE_CHECKSUM_LEN],
-            tail_payload
+            tail_payload.as_slice()
         );
         assert_eq!(summary.applied_achievements, 2);
         assert_eq!(summary.applied_items, 1);
@@ -677,9 +835,10 @@ mod tests {
         let preset = build_preset_patch(EditorPreset::DeadGodTestSave, &catalog, &snap);
         let (patched, _) = apply_save_patch_bytes(&orig, &preset, &layout).unwrap();
 
-        let backup = backup_and_write_save_atomic(&save_path, &patched, &backups, "单元测试 DeadGod")
-            .unwrap()
-            .expect("已有目标文件时必须自动生成备份");
+        let backup =
+            backup_and_write_save_atomic(&save_path, &patched, &backups, "单元测试 DeadGod")
+                .unwrap()
+                .expect("已有目标文件时必须自动生成备份");
         assert_eq!(backup.sha256, orig_sha);
 
         let after_patch = parse_save_bytes(
@@ -697,5 +856,32 @@ mod tests {
         restore_backup(&backup, &save_path, &backups).unwrap();
         let restored_sha = sha256_hex(&fs::read(&save_path).unwrap());
         assert_eq!(restored_sha, orig_sha);
+    }
+}
+
+mod pairs {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+    pub fn serialize<S: Serializer, K: Serialize, V: Serialize>(
+        m: &BTreeMap<K, V>,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        m.iter().collect::<Vec<_>>().serialize(s)
+    }
+    pub fn deserialize<
+        'de,
+        D: Deserializer<'de>,
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+    >(
+        d: D,
+    ) -> std::result::Result<BTreeMap<K, V>, D::Error> {
+        let mut map = BTreeMap::new();
+        for (k, v) in Vec::<(K, V)>::deserialize(d)? {
+            if map.insert(k, v).is_some() {
+                return Err(serde::de::Error::custom("重复字段"));
+            }
+        }
+        Ok(map)
     }
 }

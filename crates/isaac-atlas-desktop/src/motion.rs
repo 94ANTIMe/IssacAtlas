@@ -44,22 +44,9 @@ pub fn apple_spring_momentum(t: f32) -> f32 {
     (raw / end).clamp(0.0, 1.0)
 }
 
-/// 纯零开销 GPUI `div()` 1px 顶部镜面高光丝线（零 Canvas、零 PathBuilder、零每帧回调）。
-pub fn vektor_top_rim(_sweep: f32, accent: Rgba, _radius: f32) -> Div {
-    let rim_color = Rgba {
-        r: accent.r + (1.0 - accent.r) * 0.44,
-        g: accent.g + (1.0 - accent.g) * 0.44,
-        b: accent.b + (1.0 - accent.b) * 0.44,
-        a: 0.28,
-    };
-
+/// v2.1 开放画布无顶部生硬描边（保留空占位兼容既有调用，减少直线切割噪音）。
+pub fn vektor_top_rim(_sweep: f32, _accent: Rgba, _radius: f32) -> Div {
     div()
-        .absolute()
-        .top_0()
-        .left(px(14.))
-        .right(px(14.))
-        .h(px(1.))
-        .bg(rim_color)
 }
 
 /// 兼容旧名：转发至 `vektor_top_rim`。
@@ -68,15 +55,15 @@ pub fn bento_comet_overlay(sweep: f32, accent: Rgba, radius: f32) -> Div {
     vektor_top_rim(sweep, accent, radius)
 }
 
-/// `CzC8bNie` 精密等宽状态胶囊（`PASS / SYNC / 12ms / WIN` 视觉规范）。
-pub fn vektor_status_pill(text: impl Into<SharedString>, fg: Rgba, bg: Rgba, border: Rgba) -> Div {
+/// v2.1 柔角无框等宽状态标（6px 紧凑圆角 + 纯色调图底分离，去描边过载）。
+pub fn vektor_status_pill(text: impl Into<SharedString>, fg: Rgba, bg: Rgba, _border: Rgba) -> Div {
     div()
         .px(px(7.))
-        .py(px(2.))
+        .py(px(2.5))
         .rounded(px(6.))
         .bg(bg)
-        .border_1()
-        .border_color(border)
+        .font_family(crate::design::tokens::FONT_MONO)
+        .font_features(crate::design::tabular_nums())
         .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)

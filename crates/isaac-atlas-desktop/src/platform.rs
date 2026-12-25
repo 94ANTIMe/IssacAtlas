@@ -25,7 +25,7 @@ pub fn exe_dir() -> PathBuf {
 
 /// 本机持久化图标缓存目录（用于向后兼容旧版用户缓存 `%LOCALAPPDATA%\IsaacAtlas\icons`）。
 pub fn local_cache_icons_dir() -> PathBuf {
-    dirs::data_local_dir()
+    app_data_root()
         .map(|d| d.join("IsaacAtlas").join("icons"))
         .unwrap_or_else(|| exe_dir().join("icons"))
 }
@@ -677,21 +677,21 @@ pub const COMPANION_WINDOW_TITLE: &str = "IsaacAtlas · 迷你伴侣";
 
 /// 本机存档自动备份目录：`%LOCALAPPDATA%\IsaacAtlas\backups`。
 pub fn backups_dir() -> PathBuf {
-    dirs::data_local_dir()
+    app_data_root()
         .map(|d| d.join("IsaacAtlas").join("backups"))
         .unwrap_or_else(|| exe_dir().join("backups"))
 }
 
 /// 本机进度时间线记录文件：`%LOCALAPPDATA%\IsaacAtlas\history.json`。
 pub fn history_file_path() -> PathBuf {
-    dirs::data_local_dir()
+    app_data_root()
         .map(|d| d.join("IsaacAtlas").join("history.json"))
         .unwrap_or_else(|| exe_dir().join("history.json"))
 }
 
 /// 本机热/冷更新暂存与回滚目录：`%LOCALAPPDATA%\IsaacAtlas\updates`。
 pub fn updates_dir() -> PathBuf {
-    dirs::data_local_dir()
+    app_data_root()
         .map(|d| d.join("IsaacAtlas").join("updates"))
         .unwrap_or_else(|| exe_dir().join("updates"))
 }
@@ -1309,4 +1309,26 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+}
+
+pub fn app_data_root()->Option<PathBuf>{
+    std::env::var_os("ISAAC_ATLAS_TEST_HOME").map(PathBuf::from).or_else(dirs::data_local_dir)
+}
+
+/// 只在用户点击粘贴时读取图片，后台匹配结束即删除这一份临时 PNG。
+pub fn clipboard_picture()->Result<PathBuf,String>{
+    #[cfg(windows)] {
+        let time=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let path=std::env::temp_dir().join(format!("atlas-clip-{}-{time}.png",std::process::id()));
+        let out=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-STA","-Command",r#"
+            $ErrorActionPreference='Stop'
+            Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+            $im=[System.Windows.Forms.Clipboard]::GetImage()
+            if ($null -eq $im){exit 2}
+            try { $im.Save($env:ATLAS_CLIP,[System.Drawing.Imaging.ImageFormat]::Png) } finally { $im.Dispose() }
+        "#]).env("ATLAS_CLIP",&path).creation_flags(CREATE_NO_WINDOW).output().map_err(|e|e.to_string())?;
+        if out.status.success()&&path.is_file(){return Ok(path);}
+        let _=std::fs::remove_file(&path);
+    }
+    Err("剪贴板中没有可用图片，请复制截图或拖入图片文件。".into())
 }

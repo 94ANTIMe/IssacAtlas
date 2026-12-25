@@ -1,3 +1,6 @@
+pub mod library;
+pub mod mechanics;
+pub mod workbench;
 pub mod analyzer;
 pub mod app_update;
 pub mod catalog_store;

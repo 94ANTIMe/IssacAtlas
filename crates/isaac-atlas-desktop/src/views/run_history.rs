@@ -4,7 +4,7 @@
 //! （羊皮纸 / 天使房 / 恶魔房）：
 //! - 顶部 4 列严格等高 KPI 汇总条（`items_stretch()` + `vektor_top_rim`）；
 //! - 主体无死区 Master-Detail 双栏布局：左侧 330px 可筛选滚动战史索引，右侧四段式完整对局总结表
-//!   （战报头部 + 严格 2×6 结束属性矩阵 + 全道具构筑墙/饰品携带物 + 楼层与首领击杀时间轴表）。
+//!   （战报头部 + 自适应结束属性矩阵 + 全道具构筑墙/饰品携带物 + 楼层与首领击杀时间轴表）。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ use crate::run_summary_card::format_run_duration;
 use crate::style::Palette;
 use crate::ui::AtlasApp;
 
-/// 渲染「对局战史」完整主视图。
+/// 渲染「对局战史」完整主视图（含多局并排对比视图）。
 pub fn render_run_history_view(app: &AtlasApp, p: Palette, cx: &mut Context<AtlasApp>) -> Div {
     let filtered_runs = app.state.filtered_run_history();
     let filtered_owned: Vec<RunRecord> = filtered_runs.iter().map(|r| (*r).clone()).collect();
@@ -35,339 +35,584 @@ pub fn render_run_history_view(app: &AtlasApp, p: Palette, cx: &mut Context<Atla
         .and_then(|id| filtered_runs.iter().find(|r| r.run_id == id).copied())
         .or_else(|| filtered_runs.first().copied());
     let active_run_id = selected_run.map(|r| r.run_id.as_str());
+    let compared_runs: Vec<&RunRecord> = app
+        .pages
+        .compare_runs
+        .iter()
+        .filter_map(|id| app.state.run_history.iter().find(|r| &r.run_id == id))
+        .collect();
+    let showing_compare = compared_runs.len() >= 2;
 
     div()
-        .w_full()
+        .size_full()
+        .min_h_0()
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(14.))
-        // 1. 顶部 4 列等高 KPI 汇总条
+        .gap(px(10.))
+        // 1. 顶部硬边水平 4 指标带（消除四列圆角卡套路）
         .child(render_kpi_strip(app, &summary, p))
-        // 2. 主体 Master-Detail 双栏（零死区）
+        // 2. 主体 Master-Detail 双栏（支持多局并排对比）
         .child(
             div()
                 .w_full()
                 .min_w_0()
                 .flex()
                 .flex_row()
-                .items_start()
-                .gap(px(14.))
-                .child(render_left_master_panel(
-                    app,
-                    &filtered_runs,
-                    active_run_id,
-                    p,
-                    cx,
-                ))
-                .child(match selected_run {
-                    Some(run) => render_run_detail_panel(app, run, p, cx),
-                    None => render_empty_detail_panel(app, p, cx),
-                }),
+                .flex_1()
+                .min_h_0()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .id("history-master")
+                        .min_h_0()
+                        .w(px(if app.pages.narrow { 236. } else { 334. }))
+                        .flex_shrink_0()
+                        .overflow_y_scroll()
+                        .child(render_left_master_panel(
+                            app,
+                            &filtered_runs,
+                            active_run_id,
+                            p,
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "history-detail-{}-cmp{}",
+                            active_run_id.unwrap_or("none"),
+                            compared_runs.len()
+                        )))
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .child(if showing_compare {
+                            render_multi_run_compare_panel(app, &compared_runs, p, cx)
+                        } else {
+                            match selected_run {
+                                Some(run) => render_run_detail_panel(app, run, p, cx),
+                                None => render_empty_detail_panel(app, p, cx),
+                            }
+                        }),
+                ),
         )
 }
 
 // ============================================================================
-// 1. 顶部 KPI 汇总条（4 张严格等高卡片，items_stretch + vektor_top_rim）
+// 1. 顶部硬边水平 4 指标带（瑞士等宽数字 + 1px 竖线分割）
 // ============================================================================
 
 fn render_kpi_strip(app: &AtlasApp, summary: &RunHistorySummary, p: Palette) -> Div {
-    let epoch = app.state.motion_epoch;
-    let total_all = app.state.run_history.len();
-
-    // Card 1: 总对局数
-    let card_total = div()
-        .w_full()
-        .p(px(14.))
-        .rounded(px(14.))
-        .bg(p.card)
-        .border_1()
-        .border_color(p.border)
-        .shadow(p.card_shadows())
-        .flex()
-        .flex_col()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_muted)
-                        .child("总对局数"),
-                )
-                .child(motion::vektor_status_pill(
-                    format!("库内 {total_all}"),
-                    p.text_secondary,
-                    p.card_alt,
-                    p.border,
-                )),
-        )
-        .child(
-            div()
-                .text_size(px(24.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(p.text)
-                .child(format!("{}", summary.total_runs)),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.text_secondary)
-                .truncate()
-                .child(format!(
-                    "{} 胜 / {} 负 / {} 重开",
-                    summary.wins, summary.defeats, summary.resets
-                )),
-        );
-
-    // Card 2: 综合胜率（翡翠绿 / 琥珀金语义着重）
-    let (wr_fg, wr_bg, wr_border, wr_tag) = if summary.total_runs == 0 {
-        (p.warning, p.warning_soft, p.border, "待录入")
-    } else if summary.win_rate >= 50.0 {
-        (p.success, p.success_soft, p.success, "稳健")
-    } else {
-        (p.warning, p.warning_soft, p.warning, "攻坚")
+    use crate::design::{
+        editorial::index_number,
+        foundation::status_badge,
+        tabular_nums,
+        tokens::{EditorialTokens, FONT_MONO},
     };
-    let wr_ratio = (summary.win_rate / 100.0).clamp(0.0, 1.0);
+    let et = EditorialTokens::from_palette(p);
+    let total_all = app.state.run_history.len();
+    let mod_installed = app.state.mod_env.mod_installed;
+    let wr_col = if summary.total_runs == 0 {
+        p.text_muted
+    } else if summary.win_rate >= 50.0 {
+        p.success
+    } else {
+        p.warning
+    };
 
-    let card_winrate = div()
+    let cells = [
+        (
+            "R1",
+            "总对局数",
+            format!("{}", summary.total_runs),
+            format!(
+                "{} 胜 / {} 负 / {} 重开（库内 {total_all}）",
+                summary.wins, summary.defeats, summary.resets
+            ),
+            p.text,
+        ),
+        (
+            "R2",
+            "综合胜率",
+            format!("{:.1}%", summary.win_rate),
+            if summary.best_streak > 0 {
+                format!("最高连胜 {} 局 · 胜场 {}", summary.best_streak, summary.wins)
+            } else {
+                format!("当前筛选胜场 {}", summary.wins)
+            },
+            wr_col,
+        ),
+        (
+            "R3",
+            "平均耗时",
+            format_run_duration(summary.avg_duration_secs as u64),
+            if app.state.run_hide_short_resets {
+                "已过滤 <2 分钟短时重开".into()
+            } else {
+                "包含全部短时重开对局".into()
+            },
+            p.info,
+        ),
+        (
+            "R4",
+            "累计图鉴首亮",
+            format!("{} 件", summary.total_first_time_items),
+            if mod_installed {
+                "HUD Mod 自动收录战史".into()
+            } else {
+                "可在 09 设置安装 HUD Mod".into()
+            },
+            et.accent_primary,
+        ),
+    ];
+
+    // 开放式无框水平 4 指标带（直接浮于连续画布之上，靠字号层级与间距分组）
+    let mut strip = div()
         .w_full()
-        .p(px(14.))
-        .rounded(px(14.))
-        .bg(p.card)
-        .border_1()
-        .border_color(p.border)
-        .shadow(p.card_shadows())
+        .flex_shrink_0()
+        .px(px(6.))
+        .py(px(6.))
         .flex()
-        .flex_col()
-        .justify_between()
-        .gap(px(8.))
-        .child(
+        .flex_row()
+        .flex_wrap()
+        .gap(px(22.));
+
+    for (i, (code, label_text, val, sub, val_col)) in cells.into_iter().enumerate() {
+        strip = strip.child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_muted)
-                        .child("综合胜率"),
-                )
-                .child(motion::vektor_status_pill(wr_tag, wr_fg, wr_bg, wr_border)),
-        )
-        .child(
-            div()
+                .flex_1()
+                .min_w(px(if app.pages.narrow { 130. } else { 180. }))
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(3.))
                 .child(
                     div()
-                        .text_size(px(24.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(wr_fg)
-                        .child(format!("{:.1}%", summary.win_rate)),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(4.))
-                        .rounded(px(999.))
-                        .bg(p.card_alt)
-                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
                         .child(
                             div()
-                                .h_full()
-                                .w(relative(wr_ratio))
-                                .rounded(px(999.))
-                                .bg(wr_fg),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(index_number(p, code, false))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text_secondary)
+                                        .child(label_text),
+                                ),
+                        )
+                        .when(i == 0 && !app.pages.compare_runs.is_empty(), |el| {
+                            el.child(status_badge(
+                                format!("对比中 {}", app.pages.compare_runs.len()),
+                                et.accent_primary,
+                                p.accent_soft,
+                                et.accent_primary,
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .font_features(tabular_nums())
+                        .text_size(px(if app.pages.narrow { 22. } else { 28. }))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(val_col)
+                        .child(val),
+                )
+                .when(!app.pages.narrow, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .truncate()
+                            .child(sub),
+                    )
+                }),
+        );
+    }
+    strip
+}
+
+/// 多局并排对比视图（共享左侧属性标签列，消除重复矩形，仅强化有意义的数据差异）。
+fn render_multi_run_compare_panel(
+    app: &AtlasApp,
+    runs: &[&RunRecord],
+    p: Palette,
+    cx: &mut Context<AtlasApp>,
+) -> Div {
+    use crate::design::{
+        editorial::{index_number, section_marker},
+        foundation::status_badge,
+        tabular_nums,
+        tokens::{space, EditorialTokens, FONT_MONO},
+    };
+    let et = EditorialTokens::from_palette(p);
+
+    // 计算每项可比指标的最大/最小值，识别真实差异（全等则安静呈现，有差异则突出领先值与差额）
+    let stat_specs: Vec<(&str, &str, Vec<f64>, Vec<String>, bool)> = vec![
+        (
+            "伤害",
+            "DMG",
+            runs.iter().map(|r| r.stats.damage as f64).collect(),
+            runs.iter().map(|r| format!("{:.2}", r.stats.damage)).collect(),
+            true,
+        ),
+        (
+            "射速",
+            "TEARS",
+            runs.iter().map(|r| r.stats.tears as f64).collect(),
+            runs.iter().map(|r| format!("{:.2}/s", r.stats.tears)).collect(),
+            true,
+        ),
+        (
+            "移速",
+            "SPD",
+            runs.iter().map(|r| r.stats.speed as f64).collect(),
+            runs.iter().map(|r| format!("{:.2}", r.stats.speed)).collect(),
+            true,
+        ),
+        (
+            "射程",
+            "RNG",
+            runs.iter().map(|r| r.stats.range as f64).collect(),
+            runs.iter().map(|r| format!("{:.2}", r.stats.range)).collect(),
+            true,
+        ),
+        (
+            "弹速",
+            "SHOT",
+            runs.iter().map(|r| r.stats.shot_speed as f64).collect(),
+            runs.iter().map(|r| format!("{:.2}", r.stats.shot_speed)).collect(),
+            true,
+        ),
+        (
+            "幸运",
+            "LUCK",
+            runs.iter().map(|r| r.stats.luck as f64).collect(),
+            runs.iter().map(|r| format!("{:+.2}", r.stats.luck)).collect(),
+            true,
+        ),
+        (
+            "耗时",
+            "DUR",
+            runs.iter().map(|r| r.duration_secs as f64).collect(),
+            runs.iter()
+                .map(|r| format_run_duration(r.duration_secs as u64))
+                .collect(),
+            false, // 耗时越短越快
+        ),
+        (
+            "楼层",
+            "FLR",
+            runs.iter().map(|r| r.floors.len() as f64).collect(),
+            runs.iter().map(|r| format!("{} 层", r.floors.len())).collect(),
+            true,
+        ),
+        (
+            "道具数",
+            "ITEMS",
+            runs.iter().map(|r| r.items.len() as f64).collect(),
+            runs.iter().map(|r| format!("{} 件", r.items.len())).collect(),
+            true,
+        ),
+    ];
+
+    // 顶部列头：左侧留白对应共享标签列，右侧为各局角色无框头图
+    let mut header_row = div()
+        .w_full()
+        .pb(px(12.))
+        .border_b_1()
+        .border_color(p.hairline)
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap(space::S3)
+        .child(
+            div()
+                .w(px(112.))
+                .flex_shrink_0()
+                .font_family(FONT_MONO)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text_muted)
+                .child("共享指标 // METRIC"),
+        );
+
+    for (idx, r) in runs.iter().enumerate() {
+        let rid = r.run_id.clone();
+        let (out_code, out_fg, out_bg, out_bd) = outcome_pill_style(&r.outcome, p);
+        header_row = header_row.child(
+            div()
+                .flex_1()
+                .min_w(px(150.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(index_number(p, format!("RUN {}", idx + 1), true))
+                        .child(status_badge(out_code, out_fg, out_bg, out_bd))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("rh-cmp-rm-{idx}")))
+                                .cursor_pointer()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .bg(p.card_alt)
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .hover(move |s| s.bg(p.danger_soft).text_color(p.danger))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pages.compare_runs.retain(|x| x != &rid);
+                                    cx.notify();
+                                }))
+                                .child("移除"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .when_some(app.state.char_image(r.character_id as u32), |el, im| {
+                            el.child(img(im).size(px(40.)).object_fit(ObjectFit::Contain))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(r.character_name_zh.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(r.seed.to_ascii_uppercase()),
+                                ),
                         ),
                 ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.text_secondary)
-                .truncate()
-                .child(if summary.best_streak > 0 {
-                    format!(
-                        "最高连胜 {} 局 · 胜场 {}",
-                        summary.best_streak, summary.wins
+        );
+    }
+
+    // 共享标签行的开放式对比矩阵（每行左侧一份标签，右侧多局对齐，仅对真实差异高亮）
+    let mut matrix = div().w_full().flex().flex_col();
+    for (row_idx, (zh, code, vals, formatted, higher_is_better)) in stat_specs.into_iter().enumerate() {
+        let min_v = vals.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_v = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let spread = max_v - min_v;
+        let has_diff = spread > 0.05;
+        let best_v = if higher_is_better { max_v } else { min_v };
+
+        let mut row_el = div()
+            .w_full()
+            .py(px(8.))
+            .when(row_idx > 0, |el| el.border_t_1().border_color(p.hairline))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(space::S3)
+            .child(
+                div()
+                    .w(px(112.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text_secondary)
+                            .child(zh),
                     )
-                } else {
-                    format!("当前筛选胜场 {}", summary.wins)
-                }),
-        );
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.))
+                            .text_color(p.text_muted)
+                            .child(code),
+                    ),
+            );
 
-    // Card 3: 平均耗时
-    let avg_dur_text = format_run_duration(summary.avg_duration_secs as u64);
-    let card_duration = div()
-        .w_full()
-        .p(px(14.))
-        .rounded(px(14.))
-        .bg(p.card)
-        .border_1()
-        .border_color(p.border)
-        .shadow(p.card_shadows())
-        .flex()
-        .flex_col()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_muted)
-                        .child("平均耗时"),
-                )
-                .child(motion::vektor_status_pill(
-                    "MM:SS",
-                    p.info,
-                    p.info_soft,
-                    p.info,
-                )),
-        )
-        .child(
-            div()
-                .text_size(px(24.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(p.text)
-                .child(avg_dur_text),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.text_secondary)
-                .truncate()
-                .child(if app.state.run_hide_short_resets {
-                    "已过滤 <2 分钟短时重开"
+        for (v, text) in vals.into_iter().zip(formatted.into_iter()) {
+            let is_best = has_diff && (v - best_v).abs() < 0.01;
+            let delta_hint = if is_best && code != "DUR" {
+                if matches!(code, "FLR" | "ITEMS") {
+                    Some(format!("+{}", spread.round() as i64))
                 } else {
-                    "包含全部短时重开对局"
-                }),
-        );
+                    Some(format!("+{spread:.2}"))
+                }
+            } else if is_best && code == "DUR" {
+                Some("最快".to_string())
+            } else {
+                None
+            };
 
-    // Card 4: 累计图鉴首亮（纯静态 KPI 状态，Mod 管理统一收口至「08 数据与设置」）
-    let mod_installed = app.state.mod_env.mod_installed;
-    let card_first_unlocks = div()
-        .w_full()
-        .p(px(14.))
-        .rounded(px(14.))
-        .bg(p.card)
-        .border_1()
-        .border_color(p.border)
-        .shadow(p.card_shadows())
-        .flex()
-        .flex_col()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_muted)
-                        .child("累计图鉴首亮"),
-                )
-                .child(motion::vektor_status_pill(
-                    if mod_installed {
-                        "MOD 已安装"
-                    } else {
-                        "MOD 未安装"
-                    },
-                    if mod_installed { p.success } else { p.warning },
-                    if mod_installed {
+            row_el = row_el.child(
+                div()
+                    .flex_1()
+                    .min_w(px(150.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(10.))
+                    .bg(if is_best {
                         p.success_soft
                     } else {
-                        p.warning_soft
-                    },
-                    if mod_installed { p.success } else { p.warning },
-                )),
-        )
+                        rgba(0x00000000)
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .font_features(tabular_nums())
+                            .text_sm()
+                            .font_weight(if is_best {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_best {
+                                p.success
+                            } else if has_diff {
+                                p.text
+                            } else {
+                                p.text_muted
+                            })
+                            .child(text),
+                    )
+                    .when_some(delta_hint, |el, dh| {
+                        el.child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.success)
+                                .child(dh),
+                        )
+                    }),
+            );
+        }
+        matrix = matrix.child(row_el);
+    }
+
+    // 底部核心构筑行（共享左侧标签，无框像素道具墙）
+    let mut build_row = div()
+        .w_full()
+        .pt(px(12.))
+        .border_t_1()
+        .border_color(p.hairline)
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(space::S3)
         .child(
             div()
-                .text_size(px(24.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(p.warning)
-                .whitespace_nowrap()
-                .child(format!("✨ {} 件", summary.total_first_time_items)),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.text_secondary)
-                .truncate()
-                .child(if mod_installed {
-                    "原生 HUD Mod 自动收录战史"
-                } else {
-                    "前往「08 数据与设置」管理 Mod"
-                }),
+                .w(px(112.))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_secondary)
+                        .child("核心构筑"),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.))
+                        .text_color(p.text_muted)
+                        .child("BUILD"),
+                ),
         );
+
+    for r in runs {
+        let mut item_strip = div().flex_1().min_w(px(150.)).flex().flex_row().flex_wrap().gap(px(5.));
+        for it in r.items.iter().take(20) {
+            if let Some(im) = app.state.item_image(it.id) {
+                item_strip = item_strip.child(
+                    img(im)
+                        .size(px(28.))
+                        .object_fit(ObjectFit::Contain),
+                );
+            }
+        }
+        build_row = build_row.child(item_strip);
+    }
 
     div()
         .w_full()
-        .min_w_0()
+        .p(space::S5)
+        .rounded(px(20.))
+        .bg(p.card)
         .flex()
-        .flex_row()
-        .items_stretch()
-        .gap(px(12.))
-        .child(div().flex_1().min_w_0().child(motion::with_bento_entrance(
-            "rh-kpi-total",
-            epoch,
-            0,
-            p.comet_accent,
-            14.0,
-            true,
-            card_total,
-        )))
-        .child(div().flex_1().min_w_0().child(motion::with_bento_entrance(
-            "rh-kpi-winrate",
-            epoch,
-            40,
-            p.comet_accent,
-            14.0,
-            true,
-            card_winrate,
-        )))
-        .child(div().flex_1().min_w_0().child(motion::with_bento_entrance(
-            "rh-kpi-duration",
-            epoch,
-            80,
-            p.comet_accent,
-            14.0,
-            true,
-            card_duration,
-        )))
-        .child(div().flex_1().min_w_0().child(motion::with_bento_entrance(
-            "rh-kpi-first-unlocks",
-            epoch,
-            120,
-            p.comet_accent,
-            14.0,
-            true,
-            card_first_unlocks,
-        )))
+        .flex_col()
+        .gap(space::S3)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(space::S2)
+                .child(section_marker(
+                    p,
+                    "CMP",
+                    format!("多局差异对照 ({}/3 局)", runs.len()),
+                    Some("共享指标标签 · 仅突出组内领先与真实差值".into()),
+                ))
+                .child(
+                    div()
+                        .id("rh-cmp-exit")
+                        .cursor_pointer()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .bg(et.accent_primary)
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.on_accent)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pages.compare_runs.clear();
+                            cx.notify();
+                        }))
+                        .child("退出对比 · 返回单局战报"),
+                ),
+        )
+        .child(header_row)
+        .child(matrix)
+        .child(build_row)
 }
 
 // ============================================================================
@@ -408,19 +653,15 @@ fn render_left_master_panel(
     let total_all = app.state.run_history.len();
 
     div()
-        .w(px(330.))
+        .w_full()
         .flex_shrink_0()
         .relative()
-        .rounded(px(14.))
+        .rounded(px(18.))
         .bg(p.card)
-        .border_1()
-        .border_color(p.border)
-        .shadow(p.card_shadows())
         .p(px(14.))
         .flex()
         .flex_col()
         .gap(px(10.))
-        .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
         // 标题与命中计数
         .child(
             div()
@@ -581,7 +822,7 @@ fn render_left_master_panel(
                             .cursor_pointer()
                             .px(px(7.))
                             .py(px(2.))
-                            .rounded(px(999.))
+                            .rounded(px(2.))
                             .bg(if app.state.run_filter_char.is_none() {
                                 p.card_selected
                             } else {
@@ -618,7 +859,7 @@ fn render_left_master_panel(
                             .cursor_pointer()
                             .px(px(7.))
                             .py(px(2.))
-                            .rounded(px(999.))
+                            .rounded(px(2.))
                             .bg(if is_sel { p.card_selected } else { p.card_alt })
                             .border_1()
                             .border_color(if is_sel { p.accent } else { p.border })
@@ -676,7 +917,7 @@ fn render_left_master_panel(
                         div()
                             .w_full()
                             .p(px(18.))
-                            .rounded(px(10.))
+                            .rounded(px(2.))
                             .bg(p.card_alt)
                             .border_1()
                             .border_color(p.border)
@@ -743,6 +984,8 @@ fn render_run_list_row(
     cx: &mut Context<AtlasApp>,
 ) -> impl IntoElement {
     let run_id = run.run_id.clone();
+    let cmp_id = run.run_id.clone();
+    let in_compare = app.pages.compare_runs.contains(&run.run_id);
     let char_icon = app.state.char_image(run.character_id as u32);
     let (out_code, out_fg, out_bg, out_border) = outcome_pill_style(&run.outcome, p);
     let dur_text = format_run_duration(run.duration_secs as u64);
@@ -756,15 +999,14 @@ fn render_run_list_row(
         .id(SharedString::from(format!("rh-run-row-{idx}")))
         .cursor_pointer()
         .w_full()
-        .p(px(10.))
-        .rounded(px(10.))
+        .p(px(9.))
+        .rounded(px(12.))
         .bg(if selected {
             p.card_selected
         } else {
-            p.card_alt
+            rgba(0x00000000)
         })
-        .border_1()
-        .border_color(if selected { p.accent } else { p.border })
+        .when(selected, |el| el.border_1().border_color(p.accent))
         .hover(|s| if selected { s } else { s.bg(p.card_hover) })
         .on_click(cx.listener(move |this, _, _w, cx| {
             this.state.selected_run_id = Some(run_id.clone());
@@ -773,7 +1015,7 @@ fn render_run_list_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.))
+        .gap(px(9.))
         // 角色头像 36×36
         .child(render_avatar_box(
             char_icon,
@@ -790,7 +1032,7 @@ fn render_run_list_row(
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                // Row 1: 角色名 + WIN/DEFEAT/RESET 胶囊
+                // Row 1: 角色名 + 多局对比切换 + WIN/DEFEAT/RESET 标签
                 .child(
                     div()
                         .w_full()
@@ -798,7 +1040,7 @@ fn render_run_list_row(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.))
+                        .gap(px(5.))
                         .child(
                             div()
                                 .flex_1()
@@ -808,6 +1050,34 @@ fn render_run_list_row(
                                 .text_color(p.text)
                                 .truncate()
                                 .child(run.character_name_zh.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("rh-cmp-btn-{idx}")))
+                                .cursor_pointer()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(2.))
+                                .border_1()
+                                .border_color(if in_compare { p.accent } else { p.border_strong })
+                                .bg(if in_compare { p.accent } else { p.card_alt })
+                                .font_family(crate::design::tokens::FONT_MONO)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if in_compare { p.on_accent } else { p.text_secondary })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(pos) = this.pages.compare_runs.iter().position(|x| x == &cmp_id) {
+                                        this.pages.compare_runs.remove(pos);
+                                    } else {
+                                        if this.pages.compare_runs.len() >= 3 {
+                                            this.pages.compare_runs.remove(0);
+                                        }
+                                        this.pages.compare_runs.push(cmp_id.clone());
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }))
+                                .child(if in_compare { "✓对比" } else { "+对比" }),
                         )
                         .child(motion::vektor_status_pill(
                             out_code, out_fg, out_bg, out_border,
@@ -882,16 +1152,12 @@ fn render_empty_detail_panel(app: &AtlasApp, p: Palette, cx: &mut Context<AtlasA
         .flex_1()
         .min_w_0()
         .relative()
-        .rounded(px(14.))
+        .rounded(px(20.))
         .bg(p.card)
-        .border_1()
-        .border_color(p.border)
-        .shadow(p.card_shadows())
-        .p(px(24.))
+        .p(px(if app.pages.narrow { 14. } else { 24. }))
         .flex()
         .flex_col()
         .gap(px(18.))
-        .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
         // 顶部状态与标题
         .child(
             div()
@@ -948,14 +1214,14 @@ fn render_empty_detail_panel(app: &AtlasApp, p: Palette, cx: &mut Context<AtlasA
                         .child(if has_hidden_runs {
                             "当前筛选条件下暂无可展示的对局战报"
                         } else {
-                            "开启自动化「对局战史」与终局数据总结表"
+                            "记录每一局的结局与构筑"
                         }),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(p.text_secondary)
-                        .child("IsaacAtlas 内置原生 Lua 模组（isaac_atlas_hud）并原生接入 Mod Config Menu (工坊 ID: 2494192799)。每当你通关、阵亡或重开时，模组将在零入侵的前提下自动记录结束瞬间的全套属性面板、全部拾取道具与首亮标记、饰品/卡牌、经过楼层诅咒及首领击杀时间轴，并支持一键导出出版级 PNG 对局总结长图。"),
+                        .child("在「数据与设置」的「游戏与模组」中安装原生 HUD，完成一局后即可在这里查看结局、构筑与楼层记录。"),
                 ),
         )
         // 三项能力亮点微卡片（items_stretch 等高）
@@ -963,12 +1229,12 @@ fn render_empty_detail_panel(app: &AtlasApp, p: Palette, cx: &mut Context<AtlasA
             div()
                 .w_full()
                 .flex()
-                .flex_row()
+                .when(app.pages.narrow, |d| d.flex_col())
                 .items_stretch()
                 .gap(px(10.))
                 .child(render_guide_feature_tile(
                     "01",
-                    "2×6 结束属性快照",
+                    "结束属性快照",
                     "精确留存移速、射速、伤害、射程、弹速、幸运、恶魔/天使/星象概率与血量资源结构。",
                     p,
                 ))
@@ -991,7 +1257,7 @@ fn render_empty_detail_panel(app: &AtlasApp, p: Palette, cx: &mut Context<AtlasA
                 .w_full()
                 .px(px(14.))
                 .py(px(10.))
-                .rounded(px(10.))
+                .rounded(px(2.))
                 .bg(p.card_alt)
                 .border_1()
                 .border_color(p.border)
@@ -1006,7 +1272,7 @@ fn render_empty_detail_panel(app: &AtlasApp, p: Palette, cx: &mut Context<AtlasA
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_secondary)
-                        .child("在「08 数据与设置」统一管理游戏内原生 HUD 模组与战史导入"),
+                        .child("在「数据与设置」统一管理游戏内原生 HUD 模组与战史导入"),
                 )
                 .when(has_hidden_runs, |row| {
                     row.child(
@@ -1042,7 +1308,7 @@ fn render_guide_feature_tile(code: &str, title: &str, desc: &str, p: Palette) ->
         .flex_1()
         .min_w_0()
         .p(px(13.))
-        .rounded(px(12.))
+        .rounded(px(2.))
         .bg(p.card_alt)
         .border_1()
         .border_color(p.border)
@@ -1099,7 +1365,7 @@ fn render_run_detail_panel(
                 .w_full()
                 .px(px(12.))
                 .py(px(10.))
-                .rounded(px(10.))
+                .rounded(px(2.))
                 .bg(if ok { p.success_soft } else { p.danger_soft })
                 .border_1()
                 .border_color(if ok { p.success } else { p.danger })
@@ -1168,27 +1434,23 @@ fn render_run_detail_panel(
         .flex_1()
         .min_w_0()
         .relative()
-        .rounded(px(14.))
+        .rounded(px(20.))
         .bg(p.card)
-        .border_1()
-        .border_color(p.border)
-        .shadow(p.card_shadows())
-        .p(px(18.))
+        .p(px(20.))
         .flex()
         .flex_col()
-        .gap(px(16.))
-        .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
+        .gap(px(18.))
         // PNG 导出状态提示条（如有）
         .when_some(export_banner, |col, banner| col.child(banner))
         // Section A — 战报头部
         .child(render_section_a_header(app, run, p, cx))
-        .child(div().w_full().h(px(1.)).bg(p.border))
-        // Section B — 结束时全属性数值矩阵（严格 2×6 均匀等宽）
-        .child(render_section_b_stats_matrix(run, p))
-        .child(div().w_full().h(px(1.)).bg(p.border))
+        .child(div().w_full().h(px(1.)).bg(p.hairline))
+        // Section B — 终局属性（宽屏六列，窄屏三列）
+        .child(render_section_b_stats_matrix(run, p, app.pages.narrow))
+        .child(div().w_full().h(px(1.)).bg(p.hairline))
         // Section C — 全道具构筑墙与饰品/携带物
         .child(render_section_c_build_wall(app, run, p, cx))
-        .child(div().w_full().h(px(1.)).bg(p.border))
+        .child(div().w_full().h(px(1.)).bg(p.hairline))
         // Section D — 经过楼层与击杀首领时间轴总结表
         .child(render_section_d_floors_table(app, run, p))
         // 附注（若存在）
@@ -1198,7 +1460,7 @@ fn render_run_detail_panel(
                     .w_full()
                     .px(px(12.))
                     .py(px(8.))
-                    .rounded(px(10.))
+                    .rounded(px(2.))
                     .bg(p.card_alt)
                     .border_1()
                     .border_color(p.border)
@@ -1406,8 +1668,8 @@ fn render_section_a_header(
         )
 }
 
-/// Section B — 结束时全属性数值矩阵（严格 2 行 × 6 列均匀等宽网格，零空白）
-fn render_section_b_stats_matrix(run: &RunRecord, p: Palette) -> Div {
+/// Section B — 终局属性（严格 2 行 × 6 列均匀等宽网格，零空白）
+fn render_section_b_stats_matrix(run: &RunRecord, p: Palette, narrow: bool) -> Div {
     let s = &run.stats;
     let hearts_text = format_hearts_summary(s);
     let luck_color = if s.luck > 0.0 {
@@ -1477,7 +1739,7 @@ fn render_section_b_stats_matrix(run: &RunRecord, p: Palette) -> Div {
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text)
-                                .child("结束时全属性数值矩阵"),
+                                .child("终局属性"),
                         ),
                 )
                 .child(
@@ -1502,59 +1764,30 @@ fn render_section_b_stats_matrix(run: &RunRecord, p: Palette) -> Div {
                         )),
                 ),
         )
-        // Row 1: 严格 6 等宽列
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_stretch()
-                .gap(px(8.))
-                .children(
-                    row1.into_iter()
-                        .map(|(zh, code, val, fg)| render_stat_cell(zh, code, val, fg, p)),
-                ),
-        )
-        // Row 2: 严格 6 等宽列
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_stretch()
-                .gap(px(8.))
-                .children(
-                    row2.into_iter()
-                        .map(|(zh, code, val, fg)| render_stat_cell(zh, code, val, fg, p)),
-                ),
-        )
+        .children([row1, row2].into_iter().flat_map(|items| {
+            let columns = if narrow { 3 } else { 6 };
+            items.chunks(columns).map(|cells| {
+                div().w_full().flex().items_stretch().gap(px(8.))
+                    .children(cells.iter().map(|(label, code, value, color)| {
+                        render_stat_cell(label, code, value.clone(), *color, p)
+                    }))
+            }).collect::<Vec<_>>()
+        }))
 }
 
 fn render_stat_cell(label_zh: &str, code: &str, value: String, value_fg: Rgba, p: Palette) -> Div {
     div()
-        .relative()
         .flex_1()
         .min_w_0()
         .px(px(10.))
-        .py(px(9.))
+        .py(px(8.))
         .rounded(px(10.))
         .bg(p.card_alt)
-        .border_1()
-        .border_color(p.border)
         .overflow_hidden()
         .flex()
         .flex_col()
         .justify_between()
-        .gap(px(4.))
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(1.))
-                .bg(p.hairline),
-        )
+        .gap(px(3.))
         .child(
             div()
                 .flex()
@@ -1572,11 +1805,8 @@ fn render_stat_cell(label_zh: &str, code: &str, value: String, value_fg: Rgba, p
                 )
                 .child(
                     div()
-                        .px(px(4.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(p.card)
-                        .text_size(px(9.))
+                        .font_family(crate::design::tokens::FONT_MONO)
+                        .text_size(px(9.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(p.text_muted)
                         .child(code.to_string()),
@@ -1584,6 +1814,8 @@ fn render_stat_cell(label_zh: &str, code: &str, value: String, value_fg: Rgba, p
         )
         .child(
             div()
+                .font_family(crate::design::tokens::FONT_MONO)
+                .font_features(crate::design::tabular_nums())
                 .text_sm()
                 .font_weight(FontWeight::BOLD)
                 .text_color(value_fg)
@@ -1617,6 +1849,7 @@ fn render_section_c_build_wall(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(7.))
                         .child(motion::vektor_status_pill(
@@ -1630,7 +1863,7 @@ fn render_section_c_build_wall(
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text)
-                                .child("全道具构筑墙与饰品 / 携带物"),
+                                .child("道具、饰品与携带物"),
                         )
                         .child(motion::vektor_status_pill(
                             format!("{} 件道具", run.items.len()),
@@ -1660,7 +1893,7 @@ fn render_section_c_build_wall(
                 .w_full()
                 .px(px(14.))
                 .py(px(16.))
-                .rounded(px(10.))
+                .rounded(px(2.))
                 .bg(p.card_alt)
                 .border_1()
                 .border_color(p.border)
@@ -1708,19 +1941,14 @@ fn render_run_item_tile(
         .id(SharedString::from(format!("rh-item-tile-{idx}-{item_id}")))
         .cursor_pointer()
         .w(px(144.))
-        .p(px(8.))
-        .rounded(px(10.))
+        .p(px(9.))
+        .rounded(px(12.))
         .bg(if is_first {
-            p.card_selected
+            p.warning_soft
         } else {
             p.card_alt
         })
-        .border_1()
-        .border_color(if is_first { p.warning } else { p.border })
-        .hover(|s| {
-            s.bg(p.card_hover)
-                .border_color(if is_first { p.warning } else { p.border_strong })
-        })
+        .hover(|s| s.bg(p.card_hover))
         .on_click(cx.listener(move |this, _, _w, cx| {
             this.state.selected_item_id = Some(item_id);
             cx.notify();
@@ -1728,7 +1956,7 @@ fn render_run_item_tile(
         .flex()
         .flex_col()
         .gap(px(6.))
-        // 上排：真实 PNG 图标 + 品质 & 首亮/主动标签
+        // 上排：无框真实 PNG 图标 + 品质 & 首亮/主动标签
         .child(
             div()
                 .w_full()
@@ -1742,17 +1970,13 @@ fn render_run_item_tile(
                         .w(px(34.))
                         .h(px(34.))
                         .flex_shrink_0()
-                        .rounded(px(8.))
-                        .bg(p.card)
-                        .border_1()
-                        .border_color(if is_first { p.warning } else { p.border })
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(match icon_img {
                             Some(icon) => img(icon)
-                                .w(px(28.))
-                                .h(px(28.))
+                                .w(px(30.))
+                                .h(px(30.))
                                 .object_fit(ObjectFit::Contain)
                                 .into_any_element(),
                             None => div()
@@ -1841,10 +2065,8 @@ fn render_accessories_bar(
         .w_full()
         .px(px(12.))
         .py(px(10.))
-        .rounded(px(10.))
+        .rounded(px(12.))
         .bg(p.card_alt)
-        .border_1()
-        .border_color(p.border)
         .flex()
         .flex_row()
         .flex_wrap()
@@ -1934,7 +2156,7 @@ fn render_accessories_bar(
                     div()
                         .px(px(8.))
                         .py(px(3.))
-                        .rounded(px(999.))
+                        .rounded(px(2.))
                         .bg(p.info_soft)
                         .border_1()
                         .border_color(p.info)
@@ -1996,6 +2218,23 @@ fn resolve_pocket_image(app: &AtlasApp, pk: &str) -> Option<Arc<Image>> {
 fn render_section_d_floors_table(app: &AtlasApp, run: &RunRecord, p: Palette) -> Div {
     let total_floors = run.floors.len();
 
+    if app.pages.narrow {
+        return div().flex().flex_col().gap(px(8.)).w_full()
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(format!("经过 {total_floors} 层 · 首领记录")))
+            .when(run.floors.is_empty(), |el| el.child(div().text_xs().text_color(p.text_muted).child("暂无楼层记录")))
+            .children(run.floors.iter().enumerate().map(|(i, floor)| {
+                let time = format_run_duration(floor.entered_secs as u64);
+                div().flex().flex_col().gap(px(5.)).border_t_1().border_color(p.hairline).pt(px(7.))
+                    .child(div().flex().items_center().flex_wrap().gap(px(8.)).text_sm()
+                        .child(format!("{:02}   {}", i + 1, floor.floor_name_zh))
+                        .child(div().text_xs().text_color(p.text_secondary).child(time))
+                        .child(div().text_xs().text_color(p.warning).child(floor.curse_zh.clone())))
+                    .when(!floor.bosses.is_empty(), |r| r.child(
+                        div().flex().flex_wrap().gap(px(6.)).children(floor.bosses.iter().map(|boss| render_boss_kill_pill(app, boss, p)))
+                    ))
+            }));
+    }
+
     div()
         .w_full()
         .flex()
@@ -2050,25 +2289,20 @@ fn render_section_d_floors_table(app: &AtlasApp, run: &RunRecord, p: Palette) ->
                         )),
                 ),
         )
-        // 表格本体
+        // 开放式无框楼层时间轴表（仅用行间微细线分割）
         .child(
             div()
                 .w_full()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(p.border)
-                .overflow_hidden()
                 .flex()
                 .flex_col()
                 // 表头
                 .child(
                     div()
                         .w_full()
-                        .px(px(12.))
+                        .px(px(10.))
                         .py(px(8.))
-                        .bg(p.card_alt)
                         .border_b_1()
-                        .border_color(p.border)
+                        .border_color(p.hairline)
                         .flex()
                         .flex_row()
                         .items_center()
@@ -2271,7 +2505,7 @@ fn render_boss_kill_pill(app: &AtlasApp, boss: &RunBossKill, p: Palette) -> Div 
     div()
         .px(px(8.))
         .py(px(3.))
-        .rounded(px(999.))
+        .rounded(px(2.))
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -2318,7 +2552,7 @@ fn render_avatar_box(
         .w(px(box_px))
         .h(px(box_px))
         .flex_shrink_0()
-        .rounded(px(10.))
+        .rounded(px(2.))
         .bg(p.card_alt)
         .border_1()
         .border_color(p.border_strong)

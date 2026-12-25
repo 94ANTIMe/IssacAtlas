@@ -1,16 +1,22 @@
 ﻿# Windows x64 便携版打包脚本
 # 重要隐私规则：分享包严格排除任何个人存档 (.dat)、Steam ID、preferences.json、
-# data/synced_catalog.json 或玩家图标缓存目录 (icons/)。
+# data/synced_catalog.json 或运行期缓存。图标使用明确指定的内置资源目录。
 
 param(
     [string]$OutDir = "dist",
     [switch]$IncludeDesktop = $false,
     [switch]$Offline = $false,
-    [string]$BundleIconsDir = ""
+    [string]$BundleIconsDir = "",
+    [switch]$LocalOnly
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
+if ($LocalOnly) {
+    if ($OutDir -notmatch '^dist[\\/]v[0-9]+\.[0-9]+\.[0-9]+$') { throw "本地包请使用独立的 dist/vX.Y.Z 目录" }
+    if (Test-Path -LiteralPath (Join-Path $Root $OutDir)) { throw "目标目录已存在，已保留之前的所有文件。" }
+    if ((Get-Item -LiteralPath (Join-Path $Root "dist") -ErrorAction SilentlyContinue).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "dist 目录不能是联接" }
+}
 Push-Location $Root
 
 try {
@@ -27,7 +33,14 @@ try {
         throw "核心库与 CLI cargo build 失败（退出码 $LASTEXITCODE）。"
     }
 
-    $Stage = Join-Path ([System.IO.Path]::GetTempPath()) ("isaac_atlas_stage_" + [System.Guid]::NewGuid().ToString("N"))
+    if ($LocalOnly) {
+        # 本地交付直接在全新的版本目录组装，保留所有既有发行文件。
+        $Destination = Join-Path $Root $OutDir
+        New-Item -ItemType Directory -Path $Destination -ErrorAction Stop | Out-Null
+        $Stage = Join-Path $Destination "IsaacAtlas-win64-portable"
+    } else {
+        $Stage = Join-Path ([System.IO.Path]::GetTempPath()) ("isaac_atlas_stage_" + [System.Guid]::NewGuid().ToString("N"))
+    }
     New-Item -ItemType Directory -Force -Path $Stage | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $Stage "data") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $Stage "sql") | Out-Null
@@ -36,6 +49,11 @@ try {
     Copy-Item "data\offline_catalog.json" (Join-Path $Stage "data\offline_catalog.json")
     Copy-Item "sql\schema.sql" (Join-Path $Stage "sql\schema.sql")
     Copy-Item "README.md" (Join-Path $Stage "README.md")
+    foreach ($doc in @("CHANGELOG.md","DATA_COVERAGE.md")) {
+        if (Test-Path -LiteralPath (Join-Path $Root $doc)) {
+            Copy-Item -LiteralPath (Join-Path $Root $doc) -Destination (Join-Path $Stage $doc)
+        }
+    }
     Copy-Item "LICENSE_NOTICES.md" (Join-Path $Stage "LICENSE_NOTICES.md")
     Copy-Item "packaging\update.ps1" (Join-Path $Stage "update.ps1")
 
@@ -116,6 +134,7 @@ try {
         $name = $entry.Name
         if ($name -like "*.dat" -or
             $name -ieq "preferences.json" -or
+            $name -in @("backups","templates","favorites.json","backups_index.json","history.json","last_cold_update.json") -or
             $name -ieq "runs_history.json" -or
             $name -ieq "isaac_atlas_sync.lua" -or
             $name -like "*icon_cache*" -or
@@ -153,19 +172,28 @@ try {
     if (-not (Test-Path (Join-Path $Root $OutDir))) {
         New-Item -ItemType Directory -Force -Path (Join-Path $Root $OutDir) | Out-Null
     }
-    if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-    Compress-Archive -Path "$Stage\*" -DestinationPath $ZipPath -Force
+    if (-not $LocalOnly -and (Test-Path $ZipPath)) { Remove-Item -Force $ZipPath }
+    # 允许图标被运行中的预览窗口以只读方式复用。只在压缩成功后才公布 ZIP。
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $PartialZip = "$ZipPath.$([Guid]::NewGuid().ToString('N')).partial"
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $Stage, $PartialZip, [System.IO.Compression.CompressionLevel]::Optimal, $false
+    )
+    [System.IO.File]::Move($PartialZip, $ZipPath)
 
     # 尝试同步更新展开目录（若旧版 exe 正运行导致占用，保留最新 ZIP 并给出提示）
-    $FinalDir = Join-Path $Root "$OutDir\IsaacAtlas-win64-portable"
-    try {
-        if (Test-Path $FinalDir) { Remove-Item -Recurse -Force $FinalDir }
-        New-Item -ItemType Directory -Force -Path $FinalDir | Out-Null
-        Copy-Item -Path "$Stage\*" -Destination $FinalDir -Recurse -Force
-    } catch {
-        Write-Warning "展开目录 $FinalDir 正被运行中的程序占用（已跳过覆盖，但最新压缩包 $ZipPath 已生成；关闭旧窗口后解压或重跑即可）。"
-    } finally {
-        if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue }
+    if (-not $LocalOnly) {
+        $FinalDir = Join-Path $Root "$OutDir\IsaacAtlas-win64-portable"
+        try {
+            if (Test-Path $FinalDir) { Remove-Item -Recurse -Force $FinalDir }
+            New-Item -ItemType Directory -Force -Path $FinalDir | Out-Null
+            Copy-Item -Path "$Stage\*" -Destination $FinalDir -Recurse -Force
+        } catch {
+            Write-Warning "展开目录 $FinalDir 正被运行中的程序占用（已跳过覆盖，但最新压缩包 $ZipPath 已生成；关闭旧窗口后解压或重跑即可）。"
+        } finally {
+            if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue }
+        }
+
     }
 
     # 自动生成标准冷更新清单 update_manifest.json（位于 dist/ 下，不写入 ZIP，便于托管或本地校验）
@@ -187,28 +215,44 @@ try {
     }
     $ghZipUrl = "https://github.com/94ANTIMe/IssacAtlas/releases/download/v$appVer/IsaacAtlas-win64-portable.zip"
     $ghCatalogUrl = "https://raw.githubusercontent.com/94ANTIMe/IssacAtlas/main/data/offline_catalog.json"
+    if ($LocalOnly) {
+        $ghZipUrl = "IsaacAtlas-win64-portable.zip"
+        $ghCatalogUrl = "IsaacAtlas-win64-portable/data/offline_catalog.json"
+    }
     $manifestObj = [ordered]@{
         app_version         = $appVer
         published_at        = (Get-Date).ToString("yyyy-MM-dd")
         release_notes       = @(
-            "双源自动择优更新：检查新版时并发测速 GitCode 国内源与 GitHub 官方源，自动从响应最快的源拉取清单与便携包（显示当前命中源与延迟）",
-            "道具详情一键解锁：在「道具图鉴」与「下一局推荐」点开未解锁道具详情后，新增「一键解锁道具（自动备份）」按钮（游戏未运行时生效），解锁后立即自动备份、校验 CRC32 并实时刷新图鉴与推荐状态",
-            "优化总览页切换流畅度并保持全站 1,062 张图标内存预加载与零闪烁体验"
+            "数据工作台支持行内编辑、批选、差异预览、快照与选择性合并。",
+            "百科全书新增分类词条、品质详解、本地识图、收藏、组合查询和机制实验室。",
+            "九个页面按任务重新布局，角色矩阵支持多选和组合标记奖励校验。"
         )
         portable_zip_url    = $ghZipUrl
         portable_zip_sha256 = $zipSha
         catalog_url         = $ghCatalogUrl
-        catalog_sha256      = ""
+        catalog_sha256      = (Get-FileHash -LiteralPath (Join-Path $Root "data\offline_catalog.json") -Algorithm SHA256).Hash.ToLowerInvariant()
     }
     $manifestJson = $manifestObj | ConvertTo-Json -Depth 4
     $manifestPath = Join-Path $Root "$OutDir\update_manifest.json"
     $rootManifestPath = Join-Path $Root "update_manifest.json"
     $encNoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $encNoBom)
-    [System.IO.File]::WriteAllText($rootManifestPath, $manifestJson, $encNoBom)
+    if (-not $LocalOnly) {
+        [System.IO.File]::WriteAllText($rootManifestPath, $manifestJson, $encNoBom)
+    } else {
+        $Destination = Join-Path $Root $OutDir
+        foreach ($doc in @("CHANGELOG.md","DATA_COVERAGE.md","TEST_REPORT.md")) {
+            if (Test-Path -LiteralPath (Join-Path $Root $doc)) {
+                Copy-Item -LiteralPath (Join-Path $Root $doc) -Destination (Join-Path $Destination $doc)
+            }
+        }
+        $sum = $zipSha + "  IsaacAtlas-win64-portable.zip" + [Environment]::NewLine
+        $sum += (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant() + "  update_manifest.json" + [Environment]::NewLine
+        [System.IO.File]::WriteAllText((Join-Path $Destination "SHA256SUMS.txt"),$sum,$encNoBom)
+    }
 
     Write-Host "打包完成（不含任何个人存档、Steam ID、同步缓存、偏好或图标缓存）：$ZipPath"
-    Write-Host "已生成冷更新清单（SHA-256=$zipSha）：$manifestPath & $rootManifestPath"
+    Write-Host "已生成冷更新清单（SHA-256=$zipSha）：$manifestPath"
 }
 finally {
     Pop-Location

@@ -8,3 +8,9 @@ pub mod run_history;
 pub mod unlockables;
 pub mod updater_panel;
 pub mod workshop;
+
+pub mod studio;
+pub mod workbench;
+
+pub mod pages;
+pub mod sheet;

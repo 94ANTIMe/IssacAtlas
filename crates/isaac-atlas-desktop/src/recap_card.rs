@@ -272,28 +272,36 @@ function Draw-RoundedRect($graphics, $pen, [float]$x, [float]$y, [float]$w, [flo
 
 switch ($data.theme) {
     'angel_room' {
-        $bgTop = HexCol 'EAF2F8'; $bgBot = HexCol 'D4E4F0'
-        $cardBg = HexCol 'FAFCFF'; $cardAlt = HexCol 'E4EEF6'
-        $borderCol = HexCol 'B6CDE0'; $accentCol = HexCol '2B5167'; $goldCol = HexCol 'D69B1A'
-        $textCol = HexCol '162938'; $subCol = HexCol '3E5D75'; $mutedCol = HexCol '68849B'
-        $barSuccess = HexCol '1D7E5E'; $barInfo = HexCol '2463A6'; $barDanger = HexCol 'C43C3C'; $barWarn = HexCol 'C48810'
-        $badgeText = HexCol 'FFFFFF'
+        $bgTop = HexCol 'DDE6EE'; $bgBot = HexCol 'DDE6EE'
+        $cardBg = HexCol 'F2F7FB'; $cardAlt = HexCol 'D7E3EE'
+        $borderCol = HexCol 'A9C0D4'; $accentCol = HexCol '1E4E70'; $goldCol = HexCol 'C69224'
+        $textCol = HexCol '142534'; $subCol = HexCol '33526A'; $mutedCol = HexCol '567187'
+        $barSuccess = HexCol '247D5B'; $barInfo = HexCol '235D96'; $barDanger = HexCol 'B2383A'; $barWarn = HexCol 'A87312'
+        $badgeText = HexCol 'F8FBFE'
     }
     'devil_room' {
-        $bgTop = HexCol '161112'; $bgBot = HexCol '0E0A0B'
-        $cardBg = HexCol '211B1C'; $cardAlt = HexCol '2C2324'
-        $borderCol = HexCol '4A3234'; $accentCol = HexCol 'D63030'; $goldCol = HexCol 'F07842'
-        $textCol = HexCol 'F6ECEA'; $subCol = HexCol 'CCB6B2'; $mutedCol = HexCol '947D79'
-        $barSuccess = HexCol '46C485'; $barInfo = HexCol '6CA8F5'; $barDanger = HexCol 'F05E5E'; $barWarn = HexCol 'F0B046'
-        $badgeText = HexCol 'FFFFFF'
+        $bgTop = HexCol '130E10'; $bgBot = HexCol '130E10'
+        $cardBg = HexCol '1C1418'; $cardAlt = HexCol '261B20'
+        $borderCol = HexCol '3F2C33'; $accentCol = HexCol 'D94242'; $goldCol = HexCol 'D99B43'
+        $textCol = HexCol 'F3EAE8'; $subCol = HexCol 'C0ACA9'; $mutedCol = HexCol '8D777A'
+        $barSuccess = HexCol '44C082'; $barInfo = HexCol '67A4EE'; $barDanger = HexCol 'EE5A5A'; $barWarn = HexCol 'E8AE44'
+        $badgeText = HexCol 'FFFDFC'
+    }
+    'vektor_obsidian' {
+        $bgTop = HexCol '0C1016'; $bgBot = HexCol '0C1016'
+        $cardBg = HexCol '131A23'; $cardAlt = HexCol '1A2330'
+        $borderCol = HexCol '263445'; $accentCol = HexCol '2FA8E8'; $goldCol = HexCol '2AB8A8'
+        $textCol = HexCol 'EBF2FA'; $subCol = HexCol '9FB2C5'; $mutedCol = HexCol '6D8196'
+        $barSuccess = HexCol '32C991'; $barInfo = HexCol '5DA4F5'; $barDanger = HexCol 'F06A6A'; $barWarn = HexCol 'F0B62B'
+        $badgeText = HexCol '07121B'
     }
     default {
-        $bgTop = HexCol 'F6F0E4'; $bgBot = HexCol 'E8DEC9'
-        $cardBg = HexCol 'FFFDF8'; $cardAlt = HexCol 'F3ECDE'
-        $borderCol = HexCol 'D5C6AE'; $accentCol = HexCol 'C45D1E'; $goldCol = HexCol 'D18A1C'
-        $textCol = HexCol '241D16'; $subCol = HexCol '5C4F42'; $mutedCol = HexCol '8A7B6A'
-        $barSuccess = HexCol '1E8758'; $barInfo = HexCol '2567B8'; $barDanger = HexCol 'BE3838'; $barWarn = HexCol 'B8780A'
-        $badgeText = HexCol 'FFFFFF'
+        $bgTop = HexCol 'E8E0CE'; $bgBot = HexCol 'E8E0CE'
+        $cardBg = HexCol 'F5F0E5'; $cardAlt = HexCol 'DDD3BE'
+        $borderCol = HexCol 'C2B69F'; $accentCol = HexCol 'B84F1F'; $goldCol = HexCol 'D5A56E'
+        $textCol = HexCol '292722'; $subCol = HexCol '575045'; $mutedCol = HexCol '6E6352'
+        $barSuccess = HexCol '34835C'; $barInfo = HexCol '315F91'; $barDanger = HexCol 'B54343'; $barWarn = HexCol 'B27A22'
+        $badgeText = HexCol 'FAF6EE'
     }
 }
 

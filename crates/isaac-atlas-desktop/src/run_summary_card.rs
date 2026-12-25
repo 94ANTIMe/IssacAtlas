@@ -650,31 +650,40 @@ function Draw-PixelIcon($graphics, [string]$path, [float]$x, [float]$y, [float]$
 
 switch ($data.theme) {
     'angel_room' {
-        $bgTop = HexCol 'EAF2F8'; $bgBot = HexCol 'D8E6F2'
-        $panelBg = HexCol 'FAFCFF'; $tileBg = HexCol 'EDF4FA'; $stripeBg = HexCol 'F2F7FB'
-        $borderCol = HexCol 'B4CBE0'; $hairlineCol = HexCol 'D4E2EE'
-        $accentCol = HexCol '2B5167'; $goldCol = HexCol 'C98B0A'; $goldSoft = HexCol 'F5B942' 44
-        $textCol = HexCol '142636'; $subCol = HexCol '3C5A72'; $mutedCol = HexCol '688399'
-        $colSuccess = HexCol '177A57'; $colInfo = HexCol '2160A3'; $colDanger = HexCol 'BC3636'; $colWarn = HexCol 'B87D0B'
-        $badgeFg = HexCol 'FFFFFF'
+        $bgTop = HexCol 'DDE6EE'; $bgBot = HexCol 'DDE6EE'
+        $panelBg = HexCol 'F2F7FB'; $tileBg = HexCol 'D7E3EE'; $stripeBg = HexCol 'E4EEF6'
+        $borderCol = HexCol 'A9C0D4'; $hairlineCol = HexCol 'C3D4E3'
+        $accentCol = HexCol '1E4E70'; $goldCol = HexCol 'C69224'; $goldSoft = HexCol 'C69224' 44
+        $textCol = HexCol '142534'; $subCol = HexCol '33526A'; $mutedCol = HexCol '567187'
+        $colSuccess = HexCol '247D5B'; $colInfo = HexCol '235D96'; $colDanger = HexCol 'B2383A'; $colWarn = HexCol 'A87312'
+        $badgeFg = HexCol 'F8FBFE'
     }
     'devil_room' {
-        $bgTop = HexCol '141011'; $bgBot = HexCol '0C090A'
-        $panelBg = HexCol '1C1718'; $tileBg = HexCol '251E20'; $stripeBg = HexCol '211B1C'
-        $borderCol = HexCol '483133'; $hairlineCol = HexCol '322526'
-        $accentCol = HexCol 'D13030'; $goldCol = HexCol 'F5B942'; $goldSoft = HexCol 'F5B942' 38
-        $textCol = HexCol 'F6ECEA'; $subCol = HexCol 'C7B1AD'; $mutedCol = HexCol '8E7975'
-        $colSuccess = HexCol '44C484'; $colInfo = HexCol '6CA8F5'; $colDanger = HexCol 'F05B5B'; $colWarn = HexCol 'F0B046'
-        $badgeFg = HexCol 'FFFFFF'
+        $bgTop = HexCol '130E10'; $bgBot = HexCol '130E10'
+        $panelBg = HexCol '1C1418'; $tileBg = HexCol '261B20'; $stripeBg = HexCol '21181C'
+        $borderCol = HexCol '3F2C33'; $hairlineCol = HexCol '302127'
+        $accentCol = HexCol 'D94242'; $goldCol = HexCol 'D99B43'; $goldSoft = HexCol 'D99B43' 38
+        $textCol = HexCol 'F3EAE8'; $subCol = HexCol 'C0ACA9'; $mutedCol = HexCol '8D777A'
+        $colSuccess = HexCol '44C082'; $colInfo = HexCol '67A4EE'; $colDanger = HexCol 'EE5A5A'; $colWarn = HexCol 'E8AE44'
+        $badgeFg = HexCol 'FFFDFC'
+    }
+    'vektor_obsidian' {
+        $bgTop = HexCol '0C1016'; $bgBot = HexCol '0C1016'
+        $panelBg = HexCol '131A23'; $tileBg = HexCol '1A2330'; $stripeBg = HexCol '17202B'
+        $borderCol = HexCol '263445'; $hairlineCol = HexCol '1E2A38'
+        $accentCol = HexCol '2FA8E8'; $goldCol = HexCol '2AB8A8'; $goldSoft = HexCol '2FA8E8' 38
+        $textCol = HexCol 'EBF2FA'; $subCol = HexCol '9FB2C5'; $mutedCol = HexCol '6D8196'
+        $colSuccess = HexCol '32C991'; $colInfo = HexCol '5DA4F5'; $colDanger = HexCol 'F06A6A'; $colWarn = HexCol 'F0B62B'
+        $badgeFg = HexCol '07121B'
     }
     default {
-        $bgTop = HexCol 'F5EFE3'; $bgBot = HexCol 'E9DFCC'
-        $panelBg = HexCol 'FFFDF9'; $tileBg = HexCol 'F4EDE0'; $stripeBg = HexCol 'FAF5EB'
-        $borderCol = HexCol 'CFC0A8'; $hairlineCol = HexCol 'E5DAC7'
-        $accentCol = HexCol 'B85319'; $goldCol = HexCol 'C4820C'; $goldSoft = HexCol 'F2B830' 42
-        $textCol = HexCol '221B14'; $subCol = HexCol '594D40'; $mutedCol = HexCol '877867'
-        $colSuccess = HexCol '1B8254'; $colInfo = HexCol '2362AE'; $colDanger = HexCol 'B83333'; $colWarn = HexCol 'B07208'
-        $badgeFg = HexCol 'FFFFFF'
+        $bgTop = HexCol 'E8E0CE'; $bgBot = HexCol 'E8E0CE'
+        $panelBg = HexCol 'F5F0E5'; $tileBg = HexCol 'DDD3BE'; $stripeBg = HexCol 'ECE4D3'
+        $borderCol = HexCol 'C2B69F'; $hairlineCol = HexCol 'D2C7B2'
+        $accentCol = HexCol 'B84F1F'; $goldCol = HexCol 'D5A56E'; $goldSoft = HexCol 'D5A56E' 48
+        $textCol = HexCol '292722'; $subCol = HexCol '575045'; $mutedCol = HexCol '6E6352'
+        $colSuccess = HexCol '34835C'; $colInfo = HexCol '315F91'; $colDanger = HexCol 'B54343'; $colWarn = HexCol 'B27A22'
+        $badgeFg = HexCol 'FAF6EE'
     }
 }
 

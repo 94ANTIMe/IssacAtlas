@@ -71,6 +71,7 @@ impl LiveRunState {
 
 /// 定位本机《忏悔+》`log.txt` 路径（若不存在则回退查找《忏悔》日志）。
 pub fn default_isaac_log_path() -> Option<PathBuf> {
+    if std::env::var_os("ISAAC_ATLAS_TEST_HOME").is_some(){return None;}
     let docs = dirs::document_dir()?;
     let my_games = docs.join("My Games");
     let rep_plus = my_games

@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use gpui_kit::Image;
 use isaac_atlas_core::{
-    analyze_save, append_timeline_entry, apply_save_patch_bytes, backup_and_write_save_atomic,
+    analyze_save, append_timeline_entry, apply_save_patch_bytes,
     boss_mark_kind_from_entity, build_preset_patch, build_uncollected_farming_plan_filtered,
     clone_save_to_path, collect_mod_saved_runs, compare_reports, create_backup, delete_backup,
     diff_snapshots, discover_local_machine, extract_item_tags, extract_lua_run_records_from_log,
@@ -44,8 +44,8 @@ use crate::style::AppTheme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NavLayout {
-    #[default]
     Sidebar,
+    #[default]
     TopCapsule,
 }
 
@@ -53,21 +53,21 @@ impl NavLayout {
     pub fn as_str(self) -> &'static str {
         match self {
             NavLayout::Sidebar => "sidebar",
-            NavLayout::TopCapsule => "top_capsule",
+            NavLayout::TopCapsule => "top_bar",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "top_capsule" | "top" | "capsule" => NavLayout::TopCapsule,
-            _ => NavLayout::Sidebar,
+            "sidebar" | "left" => NavLayout::Sidebar,
+            _ => NavLayout::TopCapsule,
         }
     }
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            NavLayout::Sidebar => "左侧边栏导航",
-            NavLayout::TopCapsule => "全局顶部悬浮胶囊栏",
+            NavLayout::Sidebar => "左侧硬边导航栏",
+            NavLayout::TopCapsule => "水平顶部导航栏（v2 默认）",
         }
     }
 }
@@ -76,6 +76,7 @@ impl NavLayout {
 pub enum ActiveTab {
     Overview,
     Items,
+    Lab,
     Characters,
     Achievements,
     Planner,
@@ -85,21 +86,23 @@ pub enum ActiveTab {
 }
 
 impl ActiveTab {
-    pub const ALL: [ActiveTab; 8] = [
+    pub const ALL: [ActiveTab; 9] = [
         ActiveTab::Overview,
         ActiveTab::Items,
+        ActiveTab::Workshop,
+        ActiveTab::Lab,
         ActiveTab::Characters,
         ActiveTab::Achievements,
         ActiveTab::Planner,
         ActiveTab::RunHistory,
-        ActiveTab::Workshop,
         ActiveTab::Settings,
     ];
 
     pub fn label_zh(self) -> &'static str {
         match self {
             ActiveTab::Overview => "总览",
-            ActiveTab::Items => "道具图鉴",
+            ActiveTab::Items => "百科全书",
+            ActiveTab::Lab => "道具实验室",
             ActiveTab::Characters => "角色标记",
             ActiveTab::Achievements => "成就与挑战",
             ActiveTab::Planner => "下一局推荐",
@@ -113,12 +116,13 @@ impl ActiveTab {
         match self {
             ActiveTab::Overview => "01",
             ActiveTab::Items => "02",
-            ActiveTab::Characters => "03",
-            ActiveTab::Achievements => "04",
-            ActiveTab::Planner => "05",
-            ActiveTab::RunHistory => "06",
-            ActiveTab::Workshop => "07",
-            ActiveTab::Settings => "08",
+            ActiveTab::Lab => "04",
+            ActiveTab::Characters => "05",
+            ActiveTab::Achievements => "06",
+            ActiveTab::Planner => "07",
+            ActiveTab::RunHistory => "08",
+            ActiveTab::Workshop => "03",
+            ActiveTab::Settings => "09",
         }
     }
 }
@@ -144,6 +148,9 @@ impl RunOutcomeFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemsViewMode {
+    Cards,
+    Book,
+    Finder,
     Browse,
     Unlockables,
     FarmingGuide,
@@ -171,6 +178,10 @@ pub enum ChallengeFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkshopSubTab {
+    Advanced,
+    Health,
+    Extras,
+    Archive,
     Editor,
     Backups,
     Compare,
@@ -338,6 +349,9 @@ pub struct AtlasDesktopState {
     pub workshop_tab: WorkshopSubTab,
     pub editor_category: EditorCategory,
     pub editor_patch: SavePatch,
+    pub pending_write: Option<(PathBuf,bool,String,SavePatch,String)>,
+    pub merge_draft: bool,
+    pub stable_probe: Option<(Option<SystemTime>,Option<u64>)>,
     pub editor_link_mark_achievements: bool,
     pub editor_selected_char_id: u32,
     pub editor_item_page: usize,
@@ -426,7 +440,7 @@ pub struct AtlasDesktopState {
 
 impl AtlasDesktopState {
     pub fn bootstrap() -> Self {
-        let base_dir = dirs::data_local_dir()
+        let base_dir = crate::platform::app_data_root()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("IsaacAtlas");
         let prefs_path = base_dir.join("preferences.json");
@@ -438,7 +452,13 @@ impl AtlasDesktopState {
             .as_deref()
             .map(AppTheme::from_str)
             .unwrap_or_default();
-        let nav_layout = NavLayout::from_str(&prefs.nav_layout);
+        let nav_layout = if prefs.ui_edition.as_deref() != Some("v2") {
+            prefs.ui_edition = Some("v2".to_string());
+            prefs.nav_layout = NavLayout::TopCapsule.as_str().to_string();
+            NavLayout::TopCapsule
+        } else {
+            NavLayout::from_str(&prefs.nav_layout)
+        };
 
         let (catalog, catalog_origin) = load_best_catalog();
         let all_pools = collect_all_pools(&catalog);
@@ -516,9 +536,9 @@ impl AtlasDesktopState {
             ach_search_query: String::new(),
             ach_filter: AchievementFilter::All,
             ach_page_index: 0,
-            workshop_tab: WorkshopSubTab::Editor,
+            workshop_tab: WorkshopSubTab::Advanced,
             editor_category: EditorCategory::Marks,
-            editor_patch: SavePatch::default(),
+            editor_patch: SavePatch::default(),pending_write:None,merge_draft:false,stable_probe:None,
             editor_link_mark_achievements: true,
             editor_selected_char_id: 0,
             editor_item_page: 0,
@@ -584,7 +604,7 @@ impl AtlasDesktopState {
             trinket_icon_paths,
             unlockable_icon_paths,
             running_update: None,
-            update_log: "便携包已内置全量 951 张离线图标与原生 HUD Lua Mod，无需在线补图；可在本页检查程序升级或热重载公开资料库。"
+            update_log: "便携包已内置全量 离线图标与原生 HUD Lua Mod，无需在线补图；可在本页检查程序升级或热重载公开资料库。"
                 .into(),
             last_update_ok: None,
             status_message: "已加载离线公开资料库，可直接断网浏览图鉴或选择/拖入 DAT 存档分析。".into(),
@@ -666,6 +686,8 @@ impl AtlasDesktopState {
     ) {
         match parse_save_file(path, source) {
             Ok(snapshot) => {
+                self.prefs.preferred_game_version = snapshot.layout.game();
+                self.merge_draft=false;self.pending_write=None;self.stable_probe=None;
                 let report =
                     analyze_save(&snapshot, &self.catalog, self.prefs.preferred_game_version);
                 let meta_info = fs::metadata(path).ok();
@@ -712,6 +734,12 @@ impl AtlasDesktopState {
 
                 // 仅本机账号槽位才更新记忆，外部导入朋友的 DAT 不覆盖本机偏好。
                 if source != SaveSource::ExternalImported {
+                    if self.prefs.auto_watch_save && self.active_snapshot.as_ref().is_some_and(|s|s.layout.writable()) {
+                        match isaac_atlas_core::save_editor::snapshot_file(path,&backups_dir(),"选中槽位 · 初始快照",true){
+                            Ok(_)=>self.refresh_backups(),
+                            Err(e)=>self.editor_feedback=Some((false,format!("初始快照未保存 · {e}"))),
+                        }
+                    }
                     self.prefs.last_save_path = Some(path.to_path_buf());
                     self.prefs.last_account_id = account_id.clone();
                     self.prefs.last_slot = slot;
@@ -748,9 +776,22 @@ impl AtlasDesktopState {
         }
         self.nav_layout = layout;
         self.show_save_popover = false;
+        self.prefs.ui_edition = Some("v2".to_string());
         self.prefs.nav_layout = layout.as_str().to_string();
         let _ = self.prefs.save(&self.prefs_path);
         self.push_toast(true, format!("导航布局已切换为：{}", layout.label_zh()));
+    }
+
+    pub fn set_reduce_motion(&mut self, pref: Option<bool>) {
+        self.prefs.reduce_motion = pref;
+        self.prefs.ui_edition = Some("v2".to_string());
+        let _ = self.prefs.save(&self.prefs_path);
+        let label = match pref {
+            None => "跟随 Windows 系统",
+            Some(true) => "强制减少动态（0ms）",
+            Some(false) => "启用克制动效",
+        };
+        self.push_toast(true, format!("动态效果已切换为：{label}"));
     }
 
     pub fn push_toast(&mut self, ok: bool, msg: impl Into<String>) {
@@ -773,6 +814,7 @@ impl AtlasDesktopState {
             self.load_save_file(&path, source, acc_id, slot);
             return;
         }
+        self.merge_draft=false;self.pending_write=None;self.editor_patch.clear();self.stable_probe=None;
         self.active_save_path = None;
         self.active_save_source = None;
         self.active_snapshot = None;
@@ -1004,6 +1046,10 @@ impl AtlasDesktopState {
 
     pub fn trinket_image(&self, trinket_id: u32) -> Option<Arc<Image>> {
         self.icon_bank.trinket(trinket_id)
+    }
+
+    pub fn unlockable_by_key(&self, key: &str) -> Option<Arc<Image>> {
+        self.icon_bank.unlockable(&key.to_ascii_lowercase())
     }
 
     pub fn unlockable_image(&self, unlockable_id: &str, category: UnlockableCategory, numeric_id: u32) -> Option<Arc<Image>> {
@@ -1353,7 +1399,7 @@ impl AtlasDesktopState {
 
     pub fn build_selected_run_summary_card_input(&self) -> Option<(RunSummaryCardInput, PathBuf)> {
         let run = self.selected_run_record()?;
-        let export_dir = dirs::data_local_dir()
+        let export_dir = crate::platform::app_data_root()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("IsaacAtlas")
             .join("exports");
@@ -1759,9 +1805,7 @@ impl AtlasDesktopState {
         if mtime == self.watched_mtime && len == self.watched_len {
             return false;
         }
-        self.watched_mtime = mtime;
-        self.watched_len = len;
-
+        if self.stable_probe!=Some((mtime,len)){self.stable_probe=Some((mtime,len));return false;}
         let source = self
             .active_save_source
             .unwrap_or(SaveSource::ExternalImported);
@@ -1769,14 +1813,21 @@ impl AtlasDesktopState {
             // 游戏可能正在写入中途，下个周期重试
             return false;
         };
-        if self
-            .active_snapshot
-            .as_ref()
-            .is_some_and(|old| old.file_sha256 == new_snap.file_sha256)
+        self.stable_probe=None;self.watched_mtime=mtime;self.watched_len=len;
+        if self.active_snapshot.as_ref().is_some_and(|old| old.file_sha256 == new_snap.file_sha256)
         {
             return false;
         }
 
+        let regressed=self.active_snapshot.as_ref().is_some_and(|old|!old.unlocked_achievements.is_subset(&new_snap.unlocked_achievements)||!old.collected_items.is_subset(&new_snap.collected_items));
+        if source!=SaveSource::ExternalImported{
+            match isaac_atlas_core::save_editor::snapshot_file(&path,&backups_dir(),"进度变化 · 自动快照",true){
+                Ok(_)=>self.refresh_backups(),Err(e)=>self.editor_feedback=Some((false,format!("自动快照未保存 · {e}")))
+            }
+        }
+        let had_patch=!self.editor_patch.is_empty();
+        self.pending_write=None;self.editor_patch.clear();self.merge_draft=false;
+        self.prefs.preferred_game_version=new_snap.layout.game();
         let recap = self
             .active_snapshot
             .as_ref()
@@ -1802,6 +1853,10 @@ impl AtlasDesktopState {
                 self.status_message = format!("检测到存档更新：{}", diff.headline_zh());
                 self.latest_run_recap = Some(diff);
             }
+        }
+        if regressed||had_patch{
+            let msg=format!("检测到外部存档变化。{}{}",if regressed{"部分进度回退，请检查时间机器。"}else{""},if had_patch{"旧草稿已失效，请重新预览。"}else{""});
+            self.status_message=msg.clone();self.editor_feedback=Some((false,msg.clone()));self.push_toast(false,msg);
         }
         self.active_snapshot = Some(new_snap);
         self.report = Some(new_report);
@@ -1901,16 +1956,18 @@ impl AtlasDesktopState {
         }
 
         if self.editor_link_mark_achievements {
-            let unlock_flag = status.is_beaten();
-            let linked_aids: Vec<u32> = self
-                .catalog
-                .mark_rewards
-                .iter()
-                .filter(|r| r.character_id == char_id && r.mark_kind == mark)
-                .filter_map(|r| r.achievement_id)
-                .collect();
+            let linked_aids = self.catalog.mark_rewards.iter()
+                .filter(|r| r.character_id==char_id && (r.mark_kind==mark||r.mark_kind==MarkKind::AllHard))
+                .filter_map(|r|r.achievement_id).collect::<BTreeSet<_>>();
             for aid in linked_aids {
-                self.set_draft_achievement(aid, unlock_flag);
+                use isaac_atlas_core::workbench::mark_reward_earned;
+                let after=mark_reward_earned(&self.catalog,aid,|c,m|self.effective_mark(c,m));
+                let before=self.active_snapshot.as_ref().and_then(|s|mark_reward_earned(&self.catalog,aid,|c,m|s.mark_for(c,m)));
+                if let Some(value)=after {
+                    if value || before==Some(true) || self.editor_patch.achievements.get(&aid)==Some(&true) {
+                        self.set_draft_achievement(aid,value);
+                    }
+                }
             }
         }
     }
@@ -1927,18 +1984,6 @@ impl AtlasDesktopState {
     pub fn set_char_all_marks(&mut self, char_id: u32, status: MarkCompletion) {
         for mark in MarkKind::ALL_POST_IT {
             self.set_draft_mark(char_id, mark, status);
-        }
-        if self.editor_link_mark_achievements {
-            let linked_all: Vec<u32> = self
-                .catalog
-                .mark_rewards
-                .iter()
-                .filter(|r| r.character_id == char_id && r.mark_kind == MarkKind::AllHard)
-                .filter_map(|r| r.achievement_id)
-                .collect();
-            for aid in linked_all {
-                self.set_draft_achievement(aid, status.is_hard());
-            }
         }
     }
 
@@ -2124,6 +2169,17 @@ impl AtlasDesktopState {
         is_overwrite_current: bool,
         note: &str,
     ) {
+        self.pending_write=None;
+        self.finish_editor_patch(target_path,is_overwrite_current,note,false);
+    }
+
+    pub fn confirm_editor_patch(&mut self){
+        if let Some((path,same,note,_,_))=self.pending_write.clone(){
+            self.finish_editor_patch(&path,same,&note,true);
+        }
+    }
+
+    fn finish_editor_patch(&mut self,target_path:&Path,is_overwrite_current:bool,note:&str,confirmed:bool){
         let Some(source_path) = self.active_save_path.clone() else {
             self.editor_feedback = Some((false, "当前未加载任何存档，无法写入。".into()));
             return;
@@ -2132,10 +2188,14 @@ impl AtlasDesktopState {
             self.editor_feedback = Some((false, "当前草稿暂无任何改动。".into()));
             return;
         }
-        if is_overwrite_current && self.isaac_running {
+        if self.merge_draft && (is_overwrite_current || target_path.exists()) {
+            self.editor_feedback=Some((false,"合并草稿请另存为新的 .dat 文件，以保留两份来源存档。".into()));return;
+        }
+        if !is_overwrite_current && target_path==source_path { self.editor_feedback=Some((false,"副本必须使用不同路径".into()));return; }
+        if self.isaac_running || crate::platform::is_isaac_process_running() {
             self.editor_feedback = Some((
                 false,
-                "检测到《以撒的结合》(isaac-ng.exe) 正在运行！为防止游戏退出时覆盖修改，已阻止覆写当前存档——请先关闭游戏，或点击「另存为副本」。"
+                "检测到《以撒的结合》(isaac-ng.exe) 正在运行！为防止游戏退出时覆盖修改，已阻止覆写当前存档——请先关闭游戏。"
                     .into(),
             ));
             return;
@@ -2149,6 +2209,10 @@ impl AtlasDesktopState {
             }
         };
 
+        let hash=isaac_atlas_core::checksum::sha256_hex(&orig_bytes);
+        if !self.active_snapshot.as_ref().is_some_and(|s|s.file_sha256==hash){self.pending_write=None;self.editor_feedback=Some((false,"源文件已变化，需重新载入后再编辑".into()));return;}
+        let expected=match isaac_atlas_core::workbench::disk_hash(target_path){Ok(v)=>v,Err(e)=>{self.editor_feedback=Some((false,e.to_string()));return;}};
+        if is_overwrite_current && (expected!=hash||target_path!=source_path){self.pending_write=None;self.editor_feedback=Some((false,"目标文件已变化".into()));return;}
         let layout = ChecklistLayout::default();
         let (patched_bytes, summary) =
             match apply_save_patch_bytes(&orig_bytes, &self.editor_patch, &layout) {
@@ -2159,7 +2223,15 @@ impl AtlasDesktopState {
                 }
             };
 
-        match backup_and_write_save_atomic(target_path, &patched_bytes, &backups_dir(), note) {
+        let preview=(target_path.to_owned(),is_overwrite_current,note.to_owned(),self.editor_patch.clone(),expected.clone());
+        if confirmed && self.pending_write.as_ref()!=Some(&preview){
+            self.pending_write=None; self.editor_feedback=Some((false,"草稿或写入目标已变化，请重新预览".into()));return;
+        }
+        if !confirmed{
+            self.pending_write=Some(preview);self.editor_feedback=Some((true,"请在写入预览中确认目标和逐项差异。".into()));return;
+        }
+        self.pending_write=None;
+        match isaac_atlas_core::save_editor::write_checked(target_path,&patched_bytes,&backups_dir(),note,&expected) {
             Ok(backup_opt) => {
                 self.backups = list_backups(&backups_dir());
                 self.rescan_local_accounts();
@@ -2183,12 +2255,12 @@ impl AtlasDesktopState {
                     let slot = self.prefs.last_slot;
                     self.load_save_file(target_path, src, acc, slot);
                 } else {
-                    self.editor_patch.clear();
+                    self.editor_patch.clear();self.merge_draft=false;
                 }
                 self.editor_feedback = Some((true, msg));
             }
             Err(e) => {
-                self.editor_feedback = Some((false, format!("写入失败（原档未受损）：{e}")));
+                self.editor_feedback = Some((false, format!("写入失败：{e}")));
             }
         }
     }
@@ -2221,7 +2293,7 @@ impl AtlasDesktopState {
     }
 
     pub fn restore_backup_by_id(&mut self, backup_id: &str) {
-        if self.isaac_running {
+        if self.isaac_running || crate::platform::is_isaac_process_running() {
             self.editor_feedback = Some((
                 false,
                 "检测到游戏正在运行，请先关闭《以撒的结合》后再恢复备份。".into(),
@@ -2268,12 +2340,15 @@ impl AtlasDesktopState {
         let Some(save_path) = self.active_save_path.clone() else {
             return Err("请先加载一份本机存档后再一键解锁道具。".into());
         };
-        if self.isaac_running {
+        if self.isaac_running || crate::platform::is_isaac_process_running() {
             return Err("检测到《以撒的结合》正在运行！请先关闭游戏再解锁，避免退出时覆盖存档。".into());
         }
         let item = self
             .display_item_by_id(item_id)
             .ok_or_else(|| format!("未在资料库中找到道具 C{item_id}。"))?;
+        if !self.catalog.items.iter().any(|x|x.id==item_id && x.verification_status==isaac_atlas_core::VerificationStatus::Verified && !x.default_unlocked) {
+            return Err("未找到已核实的解锁映射".into());
+        }
         let Some(aid) = item.achievement_id else {
             return Err(format!("道具「{}」为初始可用或暂无对应解锁成就 ID。", item.name_zh));
         };
@@ -2282,6 +2357,9 @@ impl AtlasDesktopState {
         }
 
         let orig_bytes = fs::read(&save_path).map_err(|e| format!("读取当前存档失败：{e}"))?;
+        let expected=isaac_atlas_core::checksum::sha256_hex(&orig_bytes);
+        if !self.active_snapshot.as_ref().is_some_and(|s|s.file_sha256==expected){return Err("存档已变化，请先刷新".into());}
+        if !self.editor_patch.is_empty(){return Err("当前有未提交的修改，请先处理草稿或将本件加入草稿。".into());}
         let mut patch = SavePatch::default();
         patch.achievements.insert(aid, true);
         let layout = ChecklistLayout::default();
@@ -2289,8 +2367,8 @@ impl AtlasDesktopState {
             .map_err(|e| format!("生成解锁补丁失败：{e}"))?;
 
         let note = format!("一键解锁道具「{}」(成就 #{aid}) 前的自动备份", item.name_zh);
-        let backup_opt = backup_and_write_save_atomic(&save_path, &patched_bytes, &backups_dir(), &note)
-            .map_err(|e| format!("写入存档失败（原档未受损）：{e}"))?;
+        let backup_opt = isaac_atlas_core::save_editor::write_checked(&save_path,&patched_bytes,&backups_dir(),&note,&expected)
+            .map_err(|e| format!("写入存档失败：{e}"))?;
         self.backups = list_backups(&backups_dir());
 
         let src = self.active_save_source.unwrap_or(SaveSource::LocalNoCloud);
@@ -2310,7 +2388,7 @@ impl AtlasDesktopState {
     }
 
     pub fn clone_current_save_to_slot(&mut self, slot: u8) {
-        if self.isaac_running {
+        if self.isaac_running || crate::platform::is_isaac_process_running() {
             self.editor_feedback = Some((
                 false,
                 "检测到游戏正在运行，请先关闭《以撒的结合》后再克隆槽位。".into(),
@@ -2328,6 +2406,9 @@ impl AtlasDesktopState {
         if target == src {
             self.editor_feedback = Some((false, format!("当前存档本身就是槽位 {slot}，无需克隆。")));
             return;
+        }
+        if !self.active_snapshot.as_ref().is_some_and(|s|isaac_atlas_core::workbench::disk_hash(&src).ok().as_ref()==Some(&s.file_sha256)) {
+            self.editor_feedback=Some((false,"源文件已变化，请先刷新后再克隆".into()));return;
         }
         let note = format!("克隆当前存档覆盖槽位 {slot} 前的自动备份");
         match clone_save_to_path(&src, &target, &backups_dir(), &note) {
@@ -2355,9 +2436,10 @@ impl AtlasDesktopState {
     // ------------------------------------------------------------------
 
     pub fn load_compare_save(&mut self, path: &Path, label: String) {
+        self.compare_save_path=None;self.compare_save_label=None;self.compare_snapshot=None;self.compare_report=None;self.recompute_comparison();
         match parse_save_file(path, SaveSource::ExternalImported) {
             Ok(snap) => {
-                let rep = analyze_save(&snap, &self.catalog, self.prefs.preferred_game_version);
+                let rep = analyze_save(&snap, &self.catalog, snap.layout.game());
                 self.compare_save_path = Some(path.to_path_buf());
                 self.compare_save_label = Some(label);
                 self.compare_snapshot = Some(snap);
@@ -2404,7 +2486,7 @@ fn load_best_catalog() -> (Catalog, String) {
         if candidate.is_file() {
             if let Ok(cat) = load_catalog_from_file(&candidate) {
                 let report = validate_candidate_catalog(None, &cat);
-                if report.valid {
+                if report.valid && cat.meta.schema_version==2 {
                     return (
                         cat,
                         format!("外部资料库：{}", candidate.display()),
@@ -2436,4 +2518,57 @@ fn build_catalog_item_index(catalog: &Catalog) -> HashMap<u32, usize> {
         .enumerate()
         .map(|(idx, item)| (item.id, idx))
         .collect()
+}
+
+#[cfg(test)]
+mod v1_tests {
+    use super::*;
+    use isaac_atlas_core::{build_synthetic_save,SyntheticSaveSpec};
+    #[test]
+    fn preview_requires_confirm_and_rechecks_both_files(){
+        // Skip isolation-dependent desktop checks unless the runner supplies a sandbox.
+        let Some(base)=std::env::var_os("ISAAC_ATLAS_TEST_HOME").map(PathBuf::from) else{return};
+        let dir=base.join(format!("synthetic-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f=dir.join("synthetic.dat");let copy=dir.join("merged.dat");
+        let original=build_synthetic_save(&Default::default());
+        let external=build_synthetic_save(&SyntheticSaveSpec{unlocked_achievements:vec![7],..Default::default()});
+        fs::write(&f,&original).unwrap();
+        let mut state=AtlasDesktopState::bootstrap();
+        assert!(state.discovery.accounts.is_empty());
+        assert!(state.run_history.is_empty());
+        assert!(state.mod_env.game_dir.is_none());
+        assert!(state.prefs_path.starts_with(&base));
+        state.load_save_file(&f,SaveSource::LocalNoCloud,None,None);
+        state.editor_patch.counters.insert(3,99);
+        state.isaac_running=true;
+        state.commit_editor_patch_to_path(&f,true,"blocked");
+        assert!(state.pending_write.is_none());state.isaac_running=false;
+        for _ in 0..2 {state.commit_editor_patch_to_path(&f,true,"preview");}
+        assert!(state.pending_write.is_some(),"{:?}",state.editor_feedback);
+        assert_eq!(fs::read(&f).unwrap(),original);
+        state.editor_patch.counters.insert(3,50);
+        state.confirm_editor_patch();
+        assert_eq!(fs::read(&f).unwrap(),original);
+        state.commit_editor_patch_to_path(&f,true,"preview");
+        fs::write(&f,&external).unwrap();state.confirm_editor_patch();
+        assert_eq!(fs::read(&f).unwrap(),external);
+        assert!(!state.poll_watched_save_change());assert!(state.poll_watched_save_change());
+        assert!(state.backups.iter().any(|r|r.automatic&&r.source_path==f));
+        state.merge_draft=true;state.editor_patch.counters.insert(3,100);
+        state.commit_editor_patch_to_path(&f,true,"merge");assert!(state.pending_write.is_none());
+        state.commit_editor_patch_to_path(&copy,false,"merge");assert!(!copy.exists());
+        fs::write(&copy,&original).unwrap();
+        state.confirm_editor_patch();assert_eq!(fs::read(&copy).unwrap(),original);
+        let new_file=dir.join("result.dat");state.commit_editor_patch_to_path(&new_file,false,"merge");
+        state.confirm_editor_patch();
+        assert_eq!(parse_save_file(&new_file,SaveSource::ExternalImported).unwrap().event_counters[3],100);
+        assert_eq!(fs::read(&f).unwrap(),external);
+        state.editor_patch.counters.insert(3,18);
+        state.commit_editor_patch_to_path(&f,true,"backup");state.confirm_editor_patch();
+        assert_eq!(state.active_snapshot.as_ref().unwrap().event_counters[3],18);
+        let record=state.backups.iter().find(|r|!r.automatic&&r.source_path==f).unwrap().clone();
+        state.restore_backup_by_id(&record.id);
+        assert_eq!(fs::read(f).unwrap(),external);
+    }
 }

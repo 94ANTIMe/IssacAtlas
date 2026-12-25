@@ -50,6 +50,10 @@ pub struct AppPreferences {
     pub auto_sync_mod_data: bool,
     #[serde(default = "default_nav_layout")]
     pub nav_layout: String,
+    #[serde(default)]
+    pub reduce_motion: Option<bool>,
+    #[serde(default)]
+    pub ui_edition: Option<String>,
 }
 
 impl Default for AppPreferences {
@@ -74,6 +78,8 @@ impl Default for AppPreferences {
             record_short_resets: false,
             auto_sync_mod_data: true,
             nav_layout: default_nav_layout(),
+            reduce_motion: None,
+            ui_edition: None,
         }
     }
 }

@@ -1479,7 +1479,16 @@ function Run-AppCheck {
             Write-Output $raw
             return
         } elseif (Test-Path -LiteralPath $targetUrl) {
-            $raw = [System.IO.File]::ReadAllText($targetUrl, [System.Text.Encoding]::UTF8)
+            $file = (Resolve-Path -LiteralPath $targetUrl).ProviderPath
+            $raw = [System.IO.File]::ReadAllText($file, [System.Text.Encoding]::UTF8)
+            $local = $raw | ConvertFrom-Json
+            if ($local.PSObject.Properties['portable_zip_url'] -and $local.portable_zip_url -eq 'IsaacAtlas-win64-portable.zip') {
+                $local.portable_zip_url = Join-Path (Split-Path -Parent $file) 'IsaacAtlas-win64-portable.zip'
+                if ($local.PSObject.Properties['catalog_url'] -and $local.catalog_url -eq 'IsaacAtlas-win64-portable/data/offline_catalog.json') {
+                    $local.catalog_url = Join-Path (Split-Path -Parent $file) $local.catalog_url
+                }
+                $raw = $local | ConvertTo-Json -Depth 8
+            }
             Write-Output $raw
             return
         } else {

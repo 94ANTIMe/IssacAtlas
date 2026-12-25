@@ -4,12 +4,71 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::checksum::{
-    calc_afterbirth_checksum, sha256_hex, SAVE_CHECKSUM_LEN, SAVE_HEADER_LEN,
-};
+use crate::checksum::{calc_afterbirth_checksum, sha256_hex, SAVE_CHECKSUM_LEN, SAVE_HEADER_LEN};
 use crate::error::{AtlasError, Result};
 use crate::model::{GameVersion, MarkKind, SaveSource};
 
+/// 文件头并不能区分普通忏悔与忏悔+。写入只允许经核对的完整布局。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveLayout {
+    Plus09,
+    Plus10,
+    Rep09,
+    ReadOnly,
+}
+impl SaveLayout {
+    pub fn writable(self) -> bool {
+        matches!(self, Self::Plus09 | Self::Plus10)
+    }
+    pub fn game(self) -> GameVersion {
+        if self == Self::Rep09 {
+            GameVersion::Repentance
+        } else {
+            GameVersion::RepentancePlus
+        }
+    }
+}
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BestiaryEntry {
+    // 按 section ID - 1 排列，分别为遭遇、击杀、命中、死亡。
+    pub values: [u32; 4],
+}
+fn decode_bestiary(
+    body: &[u8],
+    size: u32,
+    count: u32,
+    entries: &mut BTreeMap<u32, BestiaryEntry>,
+) -> Result<usize> {
+    let bad = || AtlasError::Other("怪物图鉴段次序、计数或长度异常".into());
+    if !matches!(count, 4 | 5) {
+        return Err(bad());
+    }
+    let mut pos = 0;
+    for section in [4, 2, 3, 1] {
+        if read_u32_le(body, pos) != Some(section) {
+            return Err(bad());
+        }
+        let n = read_u32_le(body, pos + 4).ok_or_else(bad)? as usize;
+        pos += 8;
+        if n % 4 != 0 || n > (body.len() - pos) / 2 {
+            return Err(bad());
+        }
+        let mut seen = BTreeSet::new();
+        for _ in 0..n / 4 {
+            let key = read_u32_le(body, pos).ok_or_else(bad)?;
+            if !seen.insert(key) {
+                return Err(bad());
+            }
+            entries.entry(key).or_default().values[section as usize - 1] =
+                read_u32_le(body, pos + 4).ok_or_else(bad)?;
+            pos += 8;
+        }
+    }
+    if pos != 32 + size as usize * 2 {
+        return Err(bad());
+    }
+    Ok(pos)
+}
 /// 识别出的存档文件头部版本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,7 +82,7 @@ pub enum SaveFormatVersion {
 
 impl SaveFormatVersion {
     pub fn from_magic(magic: &str) -> Option<Self> {
-        match magic.trim_end_matches(['\0',' ']) {
+        match magic.trim_end_matches(['\0', ' ']) {
             "ISAACNGSAVE06R" => Some(Self::Rebirth),
             "ISAACNGSAVE07R" => Some(Self::Afterbirth),
             "ISAACNGSAVE08R" => Some(Self::AfterbirthPlus),
@@ -41,7 +100,7 @@ impl SaveFormatVersion {
             Self::Repentance => "ISAACNGSAVE09R",
             Self::RepentancePlus => "ISAACNGSAVE10R",
         };
-        let mut buf = [0u8; SAVE_HEADER_LEN];
+        let mut buf = [b' '; SAVE_HEADER_LEN];
         buf[..s.len()].copy_from_slice(s.as_bytes());
         buf
     }
@@ -75,7 +134,7 @@ pub enum MarkCompletion {
 
 impl MarkCompletion {
     pub fn from_raw(value: u32) -> Self {
-        match value {
+        match value & 3 {
             0 => Self::NotBeaten,
             1 => Self::Normal,
             _ => Self::Hard,
@@ -136,13 +195,17 @@ impl ChecklistLayout {
         if character_id >= 34 {
             return None;
         }
-        let c=character_id as usize;
-        let i=match (mark_offset,c){
-        (10,_)=>423+c,(11,_)=>457+c,
-        (m,0..=13)=>[27,41,55,69,83,97,116,130,144,173][m]+c,
-        (9,14)=>213,(m,14)=>203+m,
-        (9,_)=>404+c-15,(m,_)=>214+19*m+c-15};
-        Some(self.base_offset_core+i)
+        let c = character_id as usize;
+        let i = match (mark_offset, c) {
+            (10, _) => 423 + c,
+            (11, _) => 457 + c,
+            (m, 0..=13) => [27, 41, 55, 69, 83, 97, 116, 130, 144, 173][m] + c,
+            (9, 14) => 213,
+            (m, 14) => 203 + m,
+            (9, _) => 404 + c - 15,
+            (m, _) => 214 + 19 * m + c - 15,
+        };
+        Some(self.base_offset_core + i)
     }
 }
 
@@ -227,6 +290,9 @@ pub struct ChunkSummary {
 pub struct SaveSnapshot {
     pub source: SaveSource,
     pub format_version: SaveFormatVersion,
+    pub layout: SaveLayout,
+    pub extras: BTreeMap<u32, Vec<u32>>,
+    pub bestiary: BTreeMap<u32, BestiaryEntry>,
     pub file_size: usize,
     pub file_sha256: String,
     pub checksum_expected: u32,
@@ -309,7 +375,7 @@ pub fn parse_save_bytes(
     let file_sha256 = sha256_hex(data);
     let header_raw = &data[..SAVE_HEADER_LEN];
     let header_str = String::from_utf8_lossy(header_raw)
-        .trim_end_matches(['\0',' '])
+        .trim_end_matches(['\0', ' '])
         .to_string();
     let format_version = SaveFormatVersion::from_magic(&header_str)
         .ok_or(AtlasError::UnsupportedSaveHeader { header: header_str })?;
@@ -325,6 +391,8 @@ pub fn parse_save_bytes(
         });
     }
 
+    let mut extras = BTreeMap::new();
+    let mut bestiary = BTreeMap::new();
     let mut chunks = Vec::new();
     let mut unlocked_achievements = BTreeSet::new();
     let mut event_counters = Vec::new();
@@ -336,7 +404,7 @@ pub fn parse_save_bytes(
         warnings.push(layout.note.clone());
     }
 
-    let mut cursor = SAVE_HEADER_LEN+4;
+    let mut cursor = SAVE_HEADER_LEN + 4;
     while cursor + 12 <= checksum_pos {
         let chunk_type = read_u32_le(data, cursor).unwrap();
         let declared_size = read_u32_le(data, cursor + 4).unwrap();
@@ -345,21 +413,29 @@ pub fn parse_save_bytes(
 
         // Chunk 1..10 按社区文档遵循固定元素字节宽度，忽略有时不可靠的 declared_size。
         let elem_size: Option<usize> = match chunk_type {
-            1 | 4 | 5 | 6 | 7 | 10 => Some(1),
+            1 | 4 | 5 | 6 | 7 | 10 | 12 => Some(1),
             2 | 3 | 8 | 9 => Some(4),
             11 => Some(0), // Bestiary 为变长结构，安全按 declared_size 跳过。
             _ => None,
         };
 
         let body_len = match elem_size {
-            Some(sz) => (entry_count as usize).checked_mul(sz).ok_or(
-                AtlasError::ChunkOutOfBounds {
-                    chunk_type,
-                    offset: body_start,
-                    needed: usize::MAX,
-                    remaining: checksum_pos - body_start,
-                },
+            Some(0) => decode_bestiary(
+                &data[body_start..checksum_pos],
+                declared_size,
+                entry_count,
+                &mut bestiary,
             )?,
+            Some(sz) => {
+                (entry_count as usize)
+                    .checked_mul(sz)
+                    .ok_or(AtlasError::ChunkOutOfBounds {
+                        chunk_type,
+                        offset: body_start,
+                        needed: usize::MAX,
+                        remaining: checksum_pos - body_start,
+                    })?
+            }
             None => declared_size as usize,
         };
 
@@ -377,7 +453,7 @@ pub fn parse_save_bytes(
             1 => {
                 // Chunk 1: Achievements（direct ID）
                 for (idx, &flag) in body.iter().enumerate() {
-                    if idx>0 && flag != 0 {
+                    if idx > 0 && flag != 0 {
                         unlocked_achievements.insert(idx as u32);
                     }
                 }
@@ -392,7 +468,7 @@ pub fn parse_save_bytes(
             4 => {
                 // Chunk 4: Collectibles（direct ID）
                 for (idx, &flag) in body.iter().enumerate() {
-                    if idx>0 && flag != 0 {
+                    if idx > 0 && flag != 0 {
                         collected_items.insert(idx as u32);
                     }
                 }
@@ -400,13 +476,20 @@ pub fn parse_save_bytes(
             7 => {
                 // Chunk 7: Challenges（direct ID）
                 for (idx, &flag) in body.iter().enumerate() {
-                    if idx>0 && flag != 0 {
+                    if idx > 0 && flag != 0 {
                         completed_challenges.insert(idx as u32);
                     }
                 }
             }
-            11 => {
-                // Bestiary 暂不展开细项，仅记录摘要。
+            3 | 5 | 6 | 8 | 10 | 12 => {
+                let values = if matches!(chunk_type, 3 | 8) {
+                    body.chunks_exact(4)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                        .collect()
+                } else {
+                    body.iter().map(|&b| b as u32).collect()
+                };
+                extras.insert(chunk_type, values);
             }
             _ => {}
         }
@@ -421,13 +504,15 @@ pub fn parse_save_bytes(
         });
 
         cursor = body_start + body_len;
-        if chunk_type == 11 {
-            break;
-        }
     }
 
-    if ![1,2,4,7].iter().all(|id| chunks.iter().any(|x|x.chunk_type==*id)) {
-        return Err(AtlasError::UnsupportedSaveHeader{header:"缺少必要数据块".into()});
+    if ![1, 2, 4, 7]
+        .iter()
+        .all(|id| chunks.iter().any(|x| x.chunk_type == *id))
+    {
+        return Err(AtlasError::UnsupportedSaveHeader {
+            header: "缺少必要数据块".into(),
+        });
     }
     // 单独从 event_counters 提取通关标记，绝不与 unlocked_achievements 混算。
     let mut completion_marks = BTreeMap::new();
@@ -444,11 +529,41 @@ pub fn parse_save_bytes(
         completion_marks.insert(char_id, marks);
     }
 
+    let counts: Vec<_> = chunks.iter().map(|c| c.entry_count).collect();
+    let valid = cursor + 4 == checksum_pos
+        && chunks.iter().enumerate().all(|(i, c)| {
+            c.chunk_type == i as u32 + 1
+                && match c.chunk_type {
+                    11 => true,
+                    4..=7 | 10 => c.declared_size as usize == c.body_len * 4,
+                    _ => c.declared_size as usize == c.body_len,
+                }
+        });
+    let actual_layout = match (valid, format_version, counts.as_slice()) {
+        (true, SaveFormatVersion::Repentance, [642, 523, 14, 733, 7, 104, 46, 27, 2, 80, 4]) => {
+            SaveLayout::Plus09
+        }
+        (
+            true,
+            SaveFormatVersion::RepentancePlus,
+            [642, 523, 14, 733, 7, 104, 46, 27, 2, 81, 4, 37],
+        ) => SaveLayout::Plus10,
+        (true, SaveFormatVersion::Repentance, [638, 496, 14, 733, 7, 104, 46, 27, 2, 80, 4]) => {
+            SaveLayout::Rep09
+        }
+        _ => SaveLayout::ReadOnly,
+    };
+    if !actual_layout.writable() {
+        warnings.push("普通忏悔或未核实的存档布局，仅允许只读分析".into());
+    }
     let stats = SaveStats::from_counters(&event_counters, layout.base_offset_core);
 
     Ok(SaveSnapshot {
         source,
         format_version,
+        layout: actual_layout,
+        extras,
+        bestiary,
         file_size: data.len(),
         file_sha256,
         checksum_expected,
@@ -492,7 +607,7 @@ impl Default for SyntheticSaveSpec {
             format_version: SaveFormatVersion::RepentancePlus,
             achievement_slots: 642,
             unlocked_achievements: Vec::new(),
-            collectible_slots: 735,
+            collectible_slots: 733,
             collected_items: Vec::new(),
             challenge_slots: 46,
             completed_challenges: Vec::new(),
@@ -507,7 +622,7 @@ impl Default for SyntheticSaveSpec {
 pub fn build_synthetic_save(spec: &SyntheticSaveSpec) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&spec.format_version.magic_bytes());
-    out.extend_from_slice(&[0;4]);
+    out.extend_from_slice(&[0; 4]);
 
     // Chunk 1: Achievements
     let mut ach = vec![0u8; spec.achievement_slots];
@@ -555,8 +670,8 @@ pub fn build_synthetic_save(spec: &SyntheticSaveSpec) -> Vec<u8> {
     push_chunk(&mut out, 2, counters.len() as u32, &counters_bytes);
 
     // Chunk 3: Level Counters（空/最小）
-    let lvl = vec![0u8; 4 * 16];
-    push_chunk(&mut out, 3, 16, &lvl);
+    let lvl = vec![0u8; 4 * 14];
+    push_chunk(&mut out, 3, 14, &lvl);
 
     // Chunk 4: Collectibles
     let mut items = vec![0u8; spec.collectible_slots];
@@ -568,11 +683,11 @@ pub fn build_synthetic_save(spec: &SyntheticSaveSpec) -> Vec<u8> {
     push_chunk(&mut out, 4, items.len() as u32, &items);
 
     // Chunk 5: MiniBoss
-    let mini = vec![0u8; 8];
+    let mini = vec![0u8; 1 * 7];
     push_chunk(&mut out, 5, mini.len() as u32, &mini);
 
     // Chunk 6: Boss
-    let boss = vec![0u8; 16];
+    let boss = vec![0u8; 1 * 104];
     push_chunk(&mut out, 6, boss.len() as u32, &boss);
 
     // Chunk 7: Challenges
@@ -585,16 +700,24 @@ pub fn build_synthetic_save(spec: &SyntheticSaveSpec) -> Vec<u8> {
     push_chunk(&mut out, 7, ch.len() as u32, &ch);
 
     // Chunk 8: Cutscenes
-    let cut = vec![0u8; 4 * 8];
-    push_chunk(&mut out, 8, 8, &cut);
+    let cut = vec![0u8; 4 * 27];
+    push_chunk(&mut out, 8, 27, &cut);
 
     // Chunk 9: GameSettings
-    let gs = vec![0u8; 4 * 4];
-    push_chunk(&mut out, 9, 4, &gs);
+    let gs = vec![0u8; 4 * 2];
+    push_chunk(&mut out, 9, 2, &gs);
 
     // Chunk 10: SpecialSeeds
-    let seeds = vec![0u8; 8];
+    let ten = spec.format_version == SaveFormatVersion::RepentancePlus;
+    let seeds = vec![0u8; if ten { 81 } else { 80 }];
     push_chunk(&mut out, 10, seeds.len() as u32, &seeds);
+    for word in [11u32, 0, 4, 4, 0, 2, 0, 3, 0, 1, 0] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    if ten {
+        push_chunk(&mut out, 12, 37, &[0u8; 37]);
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
 
     let payload = &out[SAVE_HEADER_LEN..];
     let checksum = calc_afterbirth_checksum(payload);
@@ -604,7 +727,12 @@ pub fn build_synthetic_save(spec: &SyntheticSaveSpec) -> Vec<u8> {
 
 fn push_chunk(out: &mut Vec<u8>, chunk_type: u32, entry_count: u32, body: &[u8]) {
     out.extend_from_slice(&chunk_type.to_le_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    let size = if matches!(chunk_type, 4..=7 | 10) {
+        entry_count * 4
+    } else {
+        body.len() as u32
+    };
+    out.extend_from_slice(&size.to_le_bytes());
     out.extend_from_slice(&entry_count.to_le_bytes());
     out.extend_from_slice(body);
 }
@@ -633,10 +761,7 @@ mod tests {
         assert!(!snap.is_achievement_unlocked(463));
         assert!(snap.is_item_collected(562));
         assert!(!snap.is_item_collected(689));
-        assert_eq!(
-            snap.mark_for(16, MarkKind::BossRush),
-            MarkCompletion::Hard
-        );
+        assert_eq!(snap.mark_for(16, MarkKind::BossRush), MarkCompletion::Hard);
         assert_eq!(
             snap.mark_for(17, MarkKind::Beast),
             MarkCompletion::NotBeaten
@@ -647,8 +772,12 @@ mod tests {
     fn rejects_corrupted_checksum() {
         let mut bytes = build_synthetic_save(&SyntheticSaveSpec::default());
         bytes[SAVE_HEADER_LEN + 20] ^= 0xFF;
-        let err = parse_save_bytes(&bytes, SaveSource::ExternalImported, &ChecklistLayout::default())
-            .unwrap_err();
+        let err = parse_save_bytes(
+            &bytes,
+            SaveSource::ExternalImported,
+            &ChecklistLayout::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, AtlasError::ChecksumMismatch { .. }));
     }
 
@@ -656,8 +785,12 @@ mod tests {
     fn rejects_bad_magic_header() {
         let mut bytes = build_synthetic_save(&SyntheticSaveSpec::default());
         bytes[..14].copy_from_slice(b"NOT_AN_ISAAC_!");
-        let err = parse_save_bytes(&bytes, SaveSource::ExternalImported, &ChecklistLayout::default())
-            .unwrap_err();
+        let err = parse_save_bytes(
+            &bytes,
+            SaveSource::ExternalImported,
+            &ChecklistLayout::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, AtlasError::UnsupportedSaveHeader { .. }));
     }
 

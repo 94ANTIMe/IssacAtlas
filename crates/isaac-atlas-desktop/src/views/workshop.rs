@@ -147,83 +147,98 @@ impl AtlasApp {
         let backups_count = self.state.backups.len();
         let feedback = self.state.editor_feedback.clone();
 
-        let body: AnyElement = match sub {
+        let review=(self.pages.review||self.state.pending_write.is_some())&&!self.state.editor_patch.is_empty();
+        let body: AnyElement = if review {
+            div().id("review-changes").flex_1().min_h_0().overflow_y_scroll().child(self.draft_panel(p,cx)).into_any_element()
+        } else if sub==WorkshopSubTab::Advanced {self.data_sheet(p,cx)}
+        else {
+        let pane:AnyElement=match sub {
+            WorkshopSubTab::Advanced|WorkshopSubTab::Health|WorkshopSubTab::Extras|WorkshopSubTab::Archive=>self.render_studio_workshop(p,cx),
             WorkshopSubTab::Editor => self.render_workshop_editor(p, cx).into_any_element(),
             WorkshopSubTab::Backups => self.render_workshop_backups(p, cx).into_any_element(),
             WorkshopSubTab::Compare => self.render_workshop_compare(p, cx).into_any_element(),
         };
 
-        div()
+        div().id(SharedString::from(format!("work-pane-{sub:?}"))).flex_1().min_h_0().overflow_y_scroll()
+          .child(div().flex().flex_col().gap(px(10.)).when(sub==WorkshopSubTab::Editor,|el|el.child(self.draft_panel(p,cx))).child(pane)).into_any_element()
+        };
+        let et = crate::design::tokens::EditorialTokens::from_palette(p);
+        div().size_full().min_h_0()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            // 子页签导航栏
+            .gap(px(10.))
+            // 开放式流式子页签条（去四边硬框与垂直分割墙）
             .child(
                 div()
-                    .relative()
-                    .p(px(6.))
-                    .rounded(px(14.))
-                    .bg(p.card)
-                    .border_1()
-                    .border_color(p.border)
-                    .shadow(p.card_shadows())
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .gap(px(6.))
-                    .child(motion::vektor_top_rim(0.0, p.comet_accent, 14.0))
+                    .items_center()
+                    .gap(px(4.))
                     .children([
-                        (WorkshopSubTab::Editor, "快捷修改器".to_string()),
-                        (
-                            WorkshopSubTab::Backups,
-                            format!("备份与槽位克隆 ({backups_count})"),
-                        ),
-                        (WorkshopSubTab::Compare, "双存档对比 (好友 PK)".to_string()),
-                    ].into_iter().map(|(tab, label)| {
+                        ("03.1", WorkshopSubTab::Advanced, "数据工作台".to_string()),
+                        ("03.2", WorkshopSubTab::Editor, "快捷模板".to_string()),
+                        ("03.3", WorkshopSubTab::Extras, "怪物与扩展".to_string()),
+                        ("03.4", WorkshopSubTab::Health, "诊断与合并".to_string()),
+                        ("03.5", WorkshopSubTab::Archive, "时间机器".to_string()),
+                        ("03.6", WorkshopSubTab::Backups, format!("备份克隆 ({backups_count})")),
+                        ("03.7", WorkshopSubTab::Compare, "双档对比".to_string()),
+                    ].into_iter().map(|(code, tab, label)| {
                         let active = tab == sub;
                         div()
                             .id(SharedString::from(format!("ws-tab-{tab:?}")))
-                            .flex_1()
-                            .min_w(px(150.))
                             .cursor_pointer()
-                            .py(px(9.))
-                            .px(px(14.))
-                            .rounded(px(10.))
-                            .bg(if active { p.accent } else { rgba(0x00000000) })
+                            .py(px(7.))
+                            .px(px(11.))
+                            .rounded(px(9.))
+                            .bg(if active { p.card } else { rgba(0x00000000) })
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .justify_center()
-                            .text_sm()
-                            .font_weight(if active {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active {
-                                p.on_accent
-                            } else {
-                                p.text_secondary
-                            })
+                            .gap(px(5.))
                             .hover(|s| if active { s } else { s.bg(p.card_hover) })
-                            .on_click(cx.listener(move |this, _, _w, cx| {
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.studio_search.update(cx, |v, c| v.set_value("", w, c));
+                                this.studio_value.update(cx, |v, c| v.set_value("", w, c));
+                                this.studio.page = 0;
+                                this.pages.review = false;
+                                this.state.pending_write = None;
+                                this.pages.editing = None;
                                 this.state.workshop_tab = tab;
-                                if tab == WorkshopSubTab::Backups {
+                                if matches!(tab, WorkshopSubTab::Backups | WorkshopSubTab::Archive) {
                                     this.state.refresh_backups();
                                 }
                                 cx.notify();
                             }))
-                            .child(label)
+                            .when(active, |el| {
+                                el.child(div().w(px(5.)).h(px(5.)).rounded(px(999.)).bg(et.accent_primary))
+                            })
+                            .child(
+                                div()
+                                    .font_family(crate::design::tokens::FONT_MONO)
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if active { et.accent_primary } else { p.text_muted })
+                                    .child(code),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                                    .text_color(if active { p.text } else { p.text_secondary })
+                                    .child(label),
+                            )
                     })),
             )
-            // 操作反馈横幅
+            // 操作反馈横幅（柔和无硬框）
             .when_some(feedback, |el, (ok, msg)| {
                 el.child(
                     div()
-                        .p(px(12.))
+                        .px(px(14.))
+                        .py(px(9.))
                         .rounded(px(12.))
                         .bg(if ok { p.success_soft } else { p.danger_soft })
-                        .border_1()
-                        .border_color(if ok { p.success } else { p.danger })
                         .flex()
                         .flex_row()
                         .items_center()
@@ -242,9 +257,9 @@ impl AtlasApp {
                             div()
                                 .id("ws-fb-dismiss")
                                 .cursor_pointer()
-                                .px(px(8.))
-                                .py(px(3.))
-                                .rounded(px(999.))
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded(px(7.))
                                 .bg(p.card)
                                 .text_xs()
                                 .text_color(p.text_secondary)
@@ -257,6 +272,7 @@ impl AtlasApp {
                 )
             })
             .child(body)
+            .child(self.commit_bar(p,cx,review))
     }
 
     // ------------------------------------------------------------------
@@ -293,7 +309,7 @@ impl AtlasApp {
                     div()
                         .text_xs()
                         .text_color(p.text_secondary)
-                        .child("快捷修改器采用原地二进制补丁并重算 CRC32，所有覆写前都会强制自动备份。"),
+                        .child("载入已支持的忏悔+ 存档后可预览和提交修改，覆写前自动备份。"),
                 )
                 .into_any_element();
         }
@@ -424,7 +440,7 @@ impl AtlasApp {
                                                 .text_color(p.text_secondary)
                                                 .hover(|s| s.bg(p.card_hover))
                                                 .on_click(cx.listener(|this, _, _w, cx| {
-                                                    this.state.editor_patch.clear();
+                                                    this.state.editor_patch.clear();this.state.merge_draft=false;this.state.pending_write=None;
                                                     this.state.editor_feedback = None;
                                                     cx.notify();
                                                 }))
@@ -541,7 +557,7 @@ impl AtlasApp {
                                                     }),
                                                 )
                                             })
-                                            .child("自动备份并写入当前档")
+                                            .child("预览并写入当前档")
                                     }),
                             ),
                     )

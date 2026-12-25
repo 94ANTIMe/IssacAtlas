@@ -198,13 +198,13 @@ pub fn theme_lore(theme: AppTheme) -> ThemeLoreMeta {
     }
 }
 
-/// 窗口级原版游戏纹理底板 + 右下角典雅原版徽章水印（纯 GPUI `div` + `img`，零每帧 PathBuilder / Canvas 回调）。
+/// 窗口级降噪原版游戏纹理底板 + 右下角极淡徽章水印（v2.0 降噪规范：0.07–0.11 仅留氛围，不污染正文对比度）。
 pub fn render_theme_backdrop(bundle: &ThemeArtworkBundle, theme: AppTheme) -> Div {
     let plate_opacity = match theme {
-        AppTheme::Parchment => 0.44,
-        AppTheme::AngelRoom => 0.42,
-        AppTheme::DevilRoom => 0.48,
-        AppTheme::VektorObsidian => 0.56,
+        AppTheme::Parchment => 0.08,
+        AppTheme::AngelRoom => 0.07,
+        AppTheme::DevilRoom => 0.10,
+        AppTheme::VektorObsidian => 0.11,
     };
 
     let mut layer = div().absolute().inset_0().overflow_hidden();
@@ -224,13 +224,13 @@ pub fn render_theme_backdrop(bundle: &ThemeArtworkBundle, theme: AppTheme) -> Di
             div()
                 .absolute()
                 .right(px(28.))
-                .bottom(px(20.))
-                .w(px(196.))
-                .h(px(196.))
+                .bottom(px(46.))
+                .w(px(164.))
+                .h(px(164.))
                 .flex()
                 .items_end()
                 .justify_end()
-                .opacity(0.13)
+                .opacity(0.06)
                 .child(img(emblem).size_full().object_fit(ObjectFit::Contain)),
         );
     }
