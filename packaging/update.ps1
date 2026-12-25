@@ -1465,7 +1465,7 @@ function Write-ColdUpdateStatusJson {
 function Run-AppCheck {
     $defaultReleaseApi = "https://api.github.com/repos/94ANTIMe/IssacAtlas/releases/latest"
     $defaultRawManifest = "https://raw.githubusercontent.com/94ANTIMe/IssacAtlas/main/update_manifest.json"
-    $defaultGitCodeManifest = "https://gitcode.com/ANTIMelody/IssacAtlas/raw/main/update_manifest.json"
+    $defaultGitCodeManifest = "https://raw.gitcode.com/ANTIMelody/IssacAtlas/raw/main/update_manifest.json"
 
     if (-not [string]::IsNullOrWhiteSpace($ManifestUrl)) {
         $targetUrl = $ManifestUrl.Trim()
@@ -1482,10 +1482,10 @@ function Run-AppCheck {
         }
     }
 
-    # 双源并发测速：同时竞速 GitCode 国内源 与 GitHub 官方源，选择响应最快且有效的一方
+    # 双源并发测速：同时竞速 GitCode 国内源 与 GitHub Raw 清单（绕开 api.github.com 匿名 403 限流），选择响应最快且有效的一方
     $candidates = @(
         @{ name = "GitCode 国内源"; url = $defaultGitCodeManifest },
-        @{ name = "GitHub 官方源"; url = $defaultReleaseApi }
+        @{ name = "GitHub 官方源"; url = $defaultRawManifest }
     )
 
     $jobs = @()
@@ -1526,8 +1526,13 @@ function Run-AppCheck {
                 if ($dj.State -eq 'Completed') {
                     $res = Receive-Job -Job $dj -ErrorAction SilentlyContinue
                     if ($res -and $res.ok -and -not [string]::IsNullOrWhiteSpace($res.raw)) {
-                        $winner = $res
-                        break
+                        try {
+                            $parsed = $res.raw | ConvertFrom-Json
+                            if ($null -ne $parsed -and $parsed.PSObject.Properties['app_version']) {
+                                $winner = $res
+                                break
+                            }
+                        } catch { }
                     }
                 }
             }
