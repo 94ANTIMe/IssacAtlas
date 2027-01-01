@@ -1,0 +1,45 @@
+{
+  "version": 2,
+  "projectType": "standard",
+  "revision": 1,
+  "settings": {
+    "width": 1920,
+    "height": 1080,
+    "duration": 13,
+    "fps": 30
+  },
+  "audio": [],
+  "values": {
+    "brand": "IsaacAtlas",
+    "masthead": "SAVE JOURNAL · 以撒的结合 忏悔+",
+    "issue": "Nº 10 — 2026",
+    "chapterA": "Chapter 01 — 只读存档",
+    "wordA": "Read",
+    "bodyA": "打开存档，先看清缺口。\n717 件道具、641 项成就，\n34 名角色，一页对账。",
+    "chapterB": "Chapter 02 — 目标反查",
+    "wordB": "Plan",
+    "bodyB": "想拿哪件道具？\n从目标倒推前置步骤，\n把下一局安排明白。",
+    "chapterC": "Chapter 03 — 离线百科",
+    "wordC": "Atlas",
+    "bodyC": "中英文检索、筛选与试算，\n九个工作区，一个便携包。\nIsaacAtlas 1.0 · 离线可用。",
+    "accent": "#e5432d",
+    "paper": "#f3eee4"
+  },
+  "followDefaults": [
+    "brand",
+    "masthead",
+    "issue",
+    "chapterA",
+    "wordA",
+    "bodyA",
+    "chapterB",
+    "wordB",
+    "bodyB",
+    "chapterC",
+    "wordC",
+    "bodyC",
+    "accent",
+    "paper"
+  ],
+  "title": "isaac-atlas-journal"
+}

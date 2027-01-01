@@ -1,0 +1,82 @@
+{
+  "version": 3,
+  "projectType": "standard",
+  "runtimeVersion": 1,
+  "entry": "src/scene.js",
+  "width": 1920,
+  "height": 1080,
+  "duration": 13,
+  "fps": 30,
+  "parameters": {
+    "brand": {
+      "kind": "text",
+      "label": "品牌字标",
+      "default": "IsaacAtlas"
+    },
+    "masthead": {
+      "kind": "text",
+      "label": "刊头文字",
+      "default": "SAVE JOURNAL · 以撒的结合 忏悔+"
+    },
+    "issue": {
+      "kind": "text",
+      "label": "期号",
+      "default": "Nº 10 — 2026"
+    },
+    "chapterA": {
+      "kind": "text",
+      "label": "第一页章节",
+      "default": "Chapter 01 — 只读存档"
+    },
+    "wordA": {
+      "kind": "text",
+      "label": "第一页巨字",
+      "default": "Read"
+    },
+    "bodyA": {
+      "kind": "text",
+      "label": "第一页正文",
+      "default": "打开存档，先看清缺口。\n717 件道具、641 项成就，\n34 名角色，一页对账。"
+    },
+    "chapterB": {
+      "kind": "text",
+      "label": "第二页章节",
+      "default": "Chapter 02 — 目标反查"
+    },
+    "wordB": {
+      "kind": "text",
+      "label": "第二页巨字",
+      "default": "Plan"
+    },
+    "bodyB": {
+      "kind": "text",
+      "label": "第二页正文",
+      "default": "想拿哪件道具？\n从目标倒推前置步骤，\n把下一局安排明白。"
+    },
+    "chapterC": {
+      "kind": "text",
+      "label": "第三页章节",
+      "default": "Chapter 03 — 离线百科"
+    },
+    "wordC": {
+      "kind": "text",
+      "label": "第三页巨字",
+      "default": "Atlas"
+    },
+    "bodyC": {
+      "kind": "text",
+      "label": "第三页正文",
+      "default": "中英文检索、筛选与试算，\n九个工作区，一个便携包。\nIsaacAtlas 1.0 · 离线可用。"
+    },
+    "accent": {
+      "kind": "color",
+      "label": "强调色（第二页底色 / 句点）",
+      "default": "#e5432d"
+    },
+    "paper": {
+      "kind": "color",
+      "label": "纸张底色",
+      "default": "#f3eee4"
+    }
+  }
+}
