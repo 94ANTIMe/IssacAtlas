@@ -1,13 +1,13 @@
 {
-    "app_version":  "0.6.0",
-    "published_at":  "2026-12-25",
+    "app_version":  "1.0.0",
+    "published_at":  "2027-01-01",
     "release_notes":  [
-                          "双源自动择优更新：检查新版时并发测速 GitCode 国内源与 GitHub 官方源，自动从响应最快的源拉取清单与便携包（显示当前命中源与延迟）",
-                          "道具详情一键解锁：在「道具图鉴」与「下一局推荐」点开未解锁道具详情后，新增「一键解锁道具（自动备份）」按钮（游戏未运行时生效），解锁后立即自动备份、校验 CRC32 并实时刷新图鉴与推荐状态",
-                          "优化总览页切换流畅度并保持全站 1,062 张图标内存预加载与零闪烁体验"
+                          "数据工作台支持行内编辑、批选、差异预览、快照与选择性合并。",
+                          "百科全书新增分类词条、品质详解、本地识图、收藏、组合查询和机制实验室。",
+                          "九个页面按任务重新布局，角色矩阵支持多选和组合标记奖励校验。"
                       ],
-    "portable_zip_url":  "https://github.com/94ANTIMe/IssacAtlas/releases/download/v0.6.0/IsaacAtlas-win64-portable.zip",
-    "portable_zip_sha256":  "5d82ef22d6cbf680d834c4285e9b7cd8f8330e97dd052b01e2407454c35b55ef",
+    "portable_zip_url":  "https://github.com/94ANTIMe/IssacAtlas/releases/download/v1.0.0/IsaacAtlas-win64-portable.zip",
+    "portable_zip_sha256":  "9cad78ed8d6413f8c5ec6b32b2dc40984b2fdcf2bf1e365596b58f80ed6631c6",
     "catalog_url":  "https://raw.githubusercontent.com/94ANTIMe/IssacAtlas/main/data/offline_catalog.json",
-    "catalog_sha256":  ""
+    "catalog_sha256":  "ac4c6ba09e99394e7a59eace0398bcf68821dcfc78afe0104317f50f10a05e52"
 }
